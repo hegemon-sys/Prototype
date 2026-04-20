@@ -8,6 +8,7 @@ from ssot_sim.parser import parse_bpmn
 
 
 SAMPLE = Path(__file__).parent.parent / "samples" / "procurement.bpmn"
+PHASE3_SAMPLE = Path(__file__).parent.parent / "samples" / "phase3_constructs.bpmn"
 
 
 def test_parse_counts():
@@ -65,3 +66,18 @@ def test_parse_validation_metadata():
 def test_parse_missing_file():
     with pytest.raises(Exception):
         parse_bpmn(Path("does_not_exist.bpmn"))
+
+
+def test_parse_phase3_constructs_extensions():
+    tables = parse_bpmn(PHASE3_SAMPLE)
+    gateways = tables.gateways.set_index("id")
+    assert gateways.loc["GW_OR_Join", "or_join_activation"].startswith("any(")
+
+    activities = tables.activities.set_index("id")
+    assert bool(activities.loc["Task_B", "multi_instance"])
+    assert int(activities.loc["Task_B", "mi_cardinality"]) == 2
+    assert int(activities.loc["Task_A", "loop_max"]) == 2
+
+    boundaries = tables.events[tables.events["kind"] == "boundary"].set_index("id")
+    assert boundaries.loc["Boundary_Timer_Main", "attached_to"] == "Task_Main"
+    assert boundaries.loc["Boundary_Timer_Main", "trigger"] == "timer"

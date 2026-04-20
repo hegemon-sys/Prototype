@@ -102,7 +102,12 @@ def parse_bpmn(path: str | Path) -> Tables:
                 "time_params": None,
                 "resource_ref": None,
                 "priority": None,
+                "multi_instance": False,
+                "mi_sequential": True,
+                "mi_cardinality": 1,
+                "loop_max": 1,
             })
+            _apply_activity_loop_characteristics(activities[-1], child)
             if activity_type == "manualTask":
                 manual_actions.append({
                     "activity_id": activity_id,
@@ -309,6 +314,27 @@ def _build_lane_map(process) -> dict[str, str]:
 
 def _collect_lanes(process) -> list[tuple[str, str]]:
     return [(lane.get("id"), lane.get("name", lane.get("id"))) for lane in process.iter(bpmn("lane"))]
+
+
+def _apply_activity_loop_characteristics(row: dict[str, Any], node) -> None:
+    mi = node.find(bpmn("multiInstanceLoopCharacteristics"))
+    if mi is not None:
+        row["multi_instance"] = True
+        row["mi_sequential"] = (mi.get("isSequential", "true").lower() == "true")
+        cardinality = mi.find(bpmn("loopCardinality"))
+        if cardinality is not None and cardinality.text:
+            try:
+                row["mi_cardinality"] = max(1, int(float(cardinality.text.strip())))
+            except ValueError:
+                row["mi_cardinality"] = 1
+    std_loop = node.find(bpmn("standardLoopCharacteristics"))
+    if std_loop is not None:
+        loop_max = std_loop.get("loopMaximum")
+        if loop_max:
+            try:
+                row["loop_max"] = max(1, int(float(loop_max)))
+            except ValueError:
+                row["loop_max"] = 1
 
 
 def _infer_gateway_directions(tables: Tables) -> None:

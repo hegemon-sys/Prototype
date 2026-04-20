@@ -50,6 +50,10 @@ class AbstractActivity:
     duration: Distribution
     resource_id: str | None = None
     priority: int | None = None
+    multi_instance: bool = False
+    mi_sequential: bool = True
+    mi_cardinality: int = 1
+    loop_max: int = 1
 
 
 @dataclass

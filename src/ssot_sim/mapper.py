@@ -42,6 +42,10 @@ def map_to_abstract(tables: Tables, scenario_id: str | None = None) -> AbstractM
             duration=Distribution(kind=kind, params=params),
             resource_id=resource_ref,
             priority=int(priority) if priority is not None and not _is_nan(priority) else None,
+            multi_instance=bool(_value_or_none(a.get("multi_instance")) or False),
+            mi_sequential=bool(_value_or_none(a.get("mi_sequential")) if _value_or_none(a.get("mi_sequential")) is not None else True),
+            mi_cardinality=max(1, int(_value_or_none(a.get("mi_cardinality")) or 1)),
+            loop_max=max(1, int(_value_or_none(a.get("loop_max")) or 1)),
         )
 
     for _, g in tables.gateways.iterrows():

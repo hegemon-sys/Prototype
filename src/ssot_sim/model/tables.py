@@ -16,6 +16,7 @@ ACTIVITY_COLUMNS = [
     "id", "name", "type", "lane_id",
     "time_distribution", "time_params",
     "resource_ref", "priority",
+    "multi_instance", "mi_sequential", "mi_cardinality", "loop_max",
 ]
 
 GATEWAY_COLUMNS = [

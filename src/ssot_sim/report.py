@@ -95,6 +95,9 @@ def _sheet_summary(wb: Workbook, summary: dict[str, Any]) -> None:
         ("Кол-во ручных действий", len(summary.get("manual_actions", []))),
         ("Кол-во документов", len(summary.get("documents", []))),
     ]
+    parallel = summary.get("parallelism", {})
+    if parallel:
+        rows.append(("Макс. параллельных токенов", parallel.get("max_concurrent_tokens", 0)))
 
     for rid, u in summary.get("resource_utilization", {}).items():
         rows.append((f"Загрузка ресурса: {rid}", f"{u * 100:.1f}%"))
@@ -120,6 +123,10 @@ def _sheet_event_log(wb: Workbook, event_log: pd.DataFrame) -> None:
         "start_time": "Начало_с",
         "end_time": "Конец_с",
         "resource_id": "Ресурс",
+        "token_id": "Токен",
+        "loop_iteration": "Итерация_цикла",
+        "mi_index": "MI_Индекс",
+        "boundary_event_id": "Boundary_ИД",
         "scenario_id": "Сценарий",
         "replication": "Повторение",
     }

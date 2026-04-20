@@ -14,6 +14,7 @@ EVENT_LOG_COLUMNS = [
     "case_id", "activity_id", "activity_name", "activity_type",
     "start_time", "end_time", "resource_id", "resource_capacity",
     "is_manual", "document_ids", "scenario_id", "replication",
+    "token_id", "loop_iteration", "mi_index", "boundary_event_id",
 ]
 
 
@@ -31,6 +32,10 @@ def build_event_log(trace: list[TraceRecord]) -> pd.DataFrame:
         "document_ids": t.document_ids,
         "scenario_id": t.scenario_id,
         "replication": t.replication,
+        "token_id": t.token_id,
+        "loop_iteration": t.loop_iteration,
+        "mi_index": t.mi_index,
+        "boundary_event_id": t.boundary_event_id,
     } for t in trace]
     df = pd.DataFrame(rows, columns=EVENT_LOG_COLUMNS)
     # Canonical sort order: deterministic for diffing.
@@ -60,8 +65,8 @@ def build_summary(event_log: pd.DataFrame) -> dict[str, Any]:
     grouped = work.groupby(["replication", "case_id"])
     cycle = (grouped["end_time"].max() - grouped["start_time"].min()).dropna()
 
-    # Waiting time approximation: gap between activity start and previous
-    # activity's end within the same case. This is a lightweight MVP metric.
+    # Waiting time uses a non-overlap cursor, so parallel branches do not
+    # create artificial negative waiting samples.
     waiting_samples: list[float] = []
     waiting_by_activity: dict[str, list[float]] = defaultdict(list)
     for _, group in grouped:
@@ -73,7 +78,7 @@ def build_summary(event_log: pd.DataFrame) -> dict[str, Any]:
                 if gap > 0:
                     waiting_samples.append(gap)
                     waiting_by_activity[str(r["activity_id"])].append(float(gap))
-            prev_end = r["end_time"]
+            prev_end = max(float(prev_end or 0.0), float(r["end_time"]))
 
     wait_series = pd.Series(waiting_samples, dtype=float)
 
@@ -137,6 +142,7 @@ def build_summary(event_log: pd.DataFrame) -> dict[str, Any]:
         {doc.strip() for raw in work["document_ids"].dropna().astype(str) for doc in raw.split(",") if doc.strip()}
     )
 
+    max_parallel = _max_parallel_tokens(work)
     return {
         "cases": completed_cases if completed_cases > 0 else int(len(cycle)),
         "replications": int(n_reps),
@@ -160,6 +166,7 @@ def build_summary(event_log: pd.DataFrame) -> dict[str, Any]:
         "manual_actions": manual_actions,
         "documents": documents,
         "bottlenecks": bottlenecks,
+        "parallelism": {"max_concurrent_tokens": int(max_parallel)},
     }
 
 
@@ -175,3 +182,26 @@ def _activity_utilization_proxy(
     if rid.empty:
         return 0.0
     return max([float(utilization.get(x, 0.0)) for x in rid.tolist()] or [0.0])
+
+
+def _max_parallel_tokens(event_log: pd.DataFrame) -> int:
+    if event_log.empty:
+        return 0
+    if "token_id" not in event_log.columns:
+        return 1
+    max_parallel = 0
+    grouped = event_log.groupby(["replication", "case_id"])
+    for _, group in grouped:
+        starts = group[["start_time"]].copy()
+        starts["delta"] = 1
+        ends = group[["end_time"]].copy()
+        ends.columns = ["start_time"]
+        ends["delta"] = -1
+        timeline = pd.concat([starts, ends], ignore_index=True).sort_values(
+            ["start_time", "delta"], ascending=[True, False], kind="mergesort"
+        )
+        running = 0
+        for _, row in timeline.iterrows():
+            running += int(row["delta"])
+            max_parallel = max(max_parallel, running)
+    return max_parallel

@@ -10,6 +10,7 @@ from ssot_sim.mapper import map_to_abstract
 from ssot_sim.metrics import (
     CFLS_THRESHOLD,
     CTD_THRESHOLD,
+    POSC_THRESHOLD,
     UTILIZATION_DELTA_THRESHOLD,
     WTD_THRESHOLD,
     cfls,
@@ -105,7 +106,14 @@ def test_thresholds_have_expected_values():
     assert UTILIZATION_DELTA_THRESHOLD == 0.15
 
 
-def test_posc_is_phase_3_stub():
+def test_posc_returns_similarity_score():
     log = _build_log()
-    with pytest.raises(NotImplementedError, match="Phase 3"):
-        posc(log, log)
+    assert posc(log, log) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_evaluation_includes_posc_threshold():
+    log = _build_log()
+    report = evaluate_against_thresholds(log, log)
+    assert "POSC" in report
+    assert report["POSC"]["threshold"] == POSC_THRESHOLD
+    assert report["POSC"]["passed"]

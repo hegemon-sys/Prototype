@@ -29,6 +29,7 @@ CFLS_THRESHOLD = 0.8
 CTD_THRESHOLD = 0.2
 WTD_THRESHOLD = 0.2
 UTILIZATION_DELTA_THRESHOLD = 0.15
+POSC_THRESHOLD = 0.7
 
 _EPS = 1e-9
 # Activity types excluded from variant signatures: start/end events are
@@ -68,9 +69,8 @@ def _cycle_times(log: pd.DataFrame) -> np.ndarray:
 def _waiting_samples(log: pd.DataFrame) -> np.ndarray:
     """Waiting time per (case, non-first activity) = start − prev_end.
 
-    MVP semantics: same as results.build_summary. Negative or zero gaps
-    are dropped (true overlaps would mean multi-instance work, which is
-    Phase 3 territory).
+    Waiting time is computed on a non-overlap cursor to stay stable for
+    parallel traces.
     """
     if log.empty:
         return np.array([], dtype=float)
@@ -84,7 +84,7 @@ def _waiting_samples(log: pd.DataFrame) -> np.ndarray:
                 gap = row["start_time"] - prev_end
                 if gap > 0:
                     samples.append(float(gap))
-            prev_end = row["end_time"]
+            prev_end = max(float(prev_end or 0.0), float(row["end_time"]))
     return np.asarray(samples, dtype=float)
 
 
@@ -160,15 +160,22 @@ def resource_utilization_delta(sim_log: pd.DataFrame, ref_log: pd.DataFrame) -> 
 
 
 def posc(sim_log: pd.DataFrame, ref_log: pd.DataFrame) -> float:
-    """Partially-ordered stochastic conformance — Phase 3.
+    """Partially-ordered stochastic conformance (Phase 3 MVP).
 
-    Implementation will follow Leemans, van der Aalst & Polyvyanyy (2025).
+    We approximate partially-ordered conformance via precedence-pair
+    distribution similarity across traces:
+      1) For each case, build precedence edges A->B when end(A)<=start(B).
+      2) Weight edges by case frequency.
+      3) Return histogram intersection of normalised edge distributions.
     """
-    raise NotImplementedError(
-        "POSC is scheduled for Phase 3 — see VKR Chapter 3.4 and "
-        "Leemans et al. 2025 'Stochastic conformance checking based on "
-        "partially-ordered traces'."
-    )
+    sim_pairs = _precedence_distribution(sim_log)
+    ref_pairs = _precedence_distribution(ref_log)
+    n_sim = sum(sim_pairs.values())
+    n_ref = sum(ref_pairs.values())
+    if n_sim == 0 or n_ref == 0:
+        return 0.0 if (n_sim or n_ref) else 1.0
+    keys = set(sim_pairs) | set(ref_pairs)
+    return float(sum(min(sim_pairs[k] / n_sim, ref_pairs[k] / n_ref) for k in keys))
 
 
 # --- evaluation ------------------------------------------------------------
@@ -182,6 +189,7 @@ def evaluate_against_thresholds(
     ctd_v = ctd(sim_log, ref_log)
     wtd_v = wtd(sim_log, ref_log)
     util_v = resource_utilization_delta(sim_log, ref_log)
+    posc_v = posc(sim_log, ref_log)
 
     checks = {
         "CFLS": {
@@ -208,6 +216,34 @@ def evaluate_against_thresholds(
             "direction": "<=",
             "passed": util_v <= UTILIZATION_DELTA_THRESHOLD,
         },
+        "POSC": {
+            "value": posc_v,
+            "threshold": POSC_THRESHOLD,
+            "direction": ">=",
+            "passed": posc_v >= POSC_THRESHOLD,
+        },
     }
     checks["overall_passed"] = all(c["passed"] for k, c in checks.items() if isinstance(c, dict))
     return checks
+
+
+def _precedence_distribution(log: pd.DataFrame) -> Counter[tuple[str, str]]:
+    work = _filter_activities(log)
+    if work.empty:
+        return Counter()
+    dist: Counter[tuple[str, str]] = Counter()
+    group_keys = ["replication", "case_id"] if "replication" in work.columns else ["case_id"]
+    for _, group in work.groupby(group_keys, sort=False):
+        rows = group.sort_values(["start_time", "end_time", "activity_id"], kind="mergesort")
+        acts = list(rows[["activity_id", "start_time", "end_time"]].itertuples(index=False, name=None))
+        seen: set[tuple[str, str]] = set()
+        for i, (a_id, _a_start, a_end) in enumerate(acts):
+            for j, (b_id, b_start, _b_end) in enumerate(acts):
+                if i == j:
+                    continue
+                if float(a_end) <= float(b_start):
+                    pair = (str(a_id), str(b_id))
+                    if pair not in seen:
+                        seen.add(pair)
+                        dist[pair] += 1
+    return dist

@@ -8,7 +8,7 @@ and the case-generator coroutine that drives the model.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import simpy
@@ -36,6 +36,30 @@ class TraceRecord:
     document_ids: str | None
     scenario_id: str
     replication: int
+    token_id: str | None = None
+    loop_iteration: int | None = None
+    mi_index: int | None = None
+    boundary_event_id: str | None = None
+
+
+@dataclass
+class Token:
+    node_id: str
+    group_id: str
+    token_id: str
+    via_node: str | None = None
+
+
+@dataclass
+class CaseState:
+    case_id: str
+    done_event: simpy.Event
+    active_tokens: int = 0
+    reached_end: bool = False
+    completed: bool = False
+    token_seq: int = 0
+    split_seq: int = 0
+    join_waiting: dict[tuple[str, str], set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -51,13 +75,15 @@ class SimulationContext:
     completed_cases: int = 0
     target_cases: int | None = None
     completion_event: simpy.Event | None = None
+    resource_policies: dict[str, str] = field(default_factory=dict)
+    lifo_counters: dict[str, int] = field(default_factory=dict)
+    boundary_events_by_activity: dict[str, list[Any]] = field(default_factory=dict)
+    cases: dict[str, CaseState] = field(default_factory=dict)
 
 
 def _make_resource(env: simpy.Environment, r: AbstractResource) -> simpy.Resource:
-    if r.policy == "priority":
+    if r.policy in {"priority", "lifo"}:
         return simpy.PriorityResource(env, capacity=r.capacity)
-    # LIFO and FIFO both use simpy.Resource (FIFO is SimPy's default). LIFO
-    # is documented as Phase 3 work.
     return simpy.Resource(env, capacity=r.capacity)
 
 
@@ -68,6 +94,10 @@ def instantiate(
     replication: int,
 ) -> SimulationContext:
     resources = {rid: _make_resource(env, r) for rid, r in model.resources.items()}
+    boundary_events_by_activity: dict[str, list[Any]] = {}
+    for event in model.signal_events.values():
+        if event.attached_to:
+            boundary_events_by_activity.setdefault(event.attached_to, []).append(event)
     ctx = SimulationContext(
         env=env,
         rng=rng,
@@ -76,6 +106,8 @@ def instantiate(
         scenario_id=model.scenario.id if model.scenario else "default",
         replication=replication,
         target_cases=model.scenario.target_cases if model.scenario else None,
+        resource_policies={rid: res.policy for rid, res in model.resources.items()},
+        boundary_events_by_activity=boundary_events_by_activity,
     )
     ctx.completion_event = env.event()
     for source_id in model.arrival_sources:
@@ -92,7 +124,7 @@ def _arrival_process(ctx: SimulationContext, source_id: str):
     def spawn_case() -> None:
         ctx.case_counter += 1
         case_id = f"case_{ctx.case_counter:06d}"
-        env.process(_case_process(ctx, case_id, source_id))
+        env.process(_case_runner(ctx, case_id, source_id))
 
     if run_mode == "ncases":
         for i in range(target):
@@ -125,13 +157,13 @@ def _arrival_process(ctx: SimulationContext, source_id: str):
         yield env.timeout(max(dt, 0.0))
 
 
-def _case_process(ctx: SimulationContext, case_id: str, entry_node: str):
-    """Drive one case through the graph from `entry_node` until an end node."""
+def _case_runner(ctx: SimulationContext, case_id: str, entry_node: str):
+    """Run one case as a token network until all tokens finish."""
     env = ctx.env
     model = ctx.model
-    current = entry_node
+    state = CaseState(case_id=case_id, done_event=env.event())
+    ctx.cases[case_id] = state
 
-    # Record the arrival timestamp on the start event.
     ctx.trace.append(TraceRecord(
         case_id=case_id,
         node_id=entry_node,
@@ -147,12 +179,54 @@ def _case_process(ctx: SimulationContext, case_id: str, entry_node: str):
         replication=ctx.replication,
     ))
 
-    current = _pick_next(ctx, entry_node)
+    first_hops = _pick_successors(ctx, state, entry_node, "root", entry_node)
+    if not first_hops:
+        state.done_event.succeed(env.now)
+    for node_id, group_id in first_hops:
+        _spawn_token(ctx, state, node_id, group_id, entry_node)
+
+    yield state.done_event
+    state.completed = True
+    if state.reached_end:
+        ctx.completed_cases += 1
+        if (
+            ctx.completion_event is not None
+            and not ctx.completion_event.triggered
+            and ctx.target_cases is not None
+            and ctx.completed_cases >= ctx.target_cases
+        ):
+            ctx.completion_event.succeed(env.now)
+
+
+def _spawn_token(
+    ctx: SimulationContext,
+    state: CaseState,
+    node_id: str,
+    group_id: str,
+    via_node: str | None,
+) -> None:
+    state.token_seq += 1
+    token = Token(
+        node_id=node_id,
+        group_id=group_id,
+        token_id=f"{state.case_id}/t{state.token_seq:05d}",
+        via_node=via_node,
+    )
+    state.active_tokens += 1
+    ctx.env.process(_token_process(ctx, state, token))
+
+
+def _token_process(ctx: SimulationContext, state: CaseState, token: Token):
+    env = ctx.env
+    model = ctx.model
+    current = token.node_id
+    via = token.via_node
 
     while current is not None:
         if current in model.end_nodes:
+            state.reached_end = True
             ctx.trace.append(TraceRecord(
-                case_id=case_id,
+                case_id=state.case_id,
                 node_id=current,
                 node_name=current,
                 node_type="endEvent",
@@ -164,100 +238,216 @@ def _case_process(ctx: SimulationContext, case_id: str, entry_node: str):
                 document_ids=None,
                 scenario_id=ctx.scenario_id,
                 replication=ctx.replication,
+                token_id=token.token_id,
             ))
-            ctx.completed_cases += 1
-            if (
-                ctx.completion_event is not None
-                and not ctx.completion_event.triggered
-                and ctx.target_cases is not None
-                and ctx.completed_cases >= ctx.target_cases
-            ):
-                ctx.completion_event.succeed(env.now)
-            return
+            break
 
+        next_hops: list[tuple[str, str]] = []
         if current in model.activities:
-            yield from _run_activity(ctx, case_id, model.activities[current])
-            current = _pick_next(ctx, current)
+            act = model.activities[current]
+            next_hops = yield from _run_activity(ctx, state, token, act)
         elif current in model.routing_points:
-            gw = model.routing_points[current]
-            if gw.direction == "split":
-                current = _pick_next(ctx, current)
-            else:
-                # MVP: join nodes simply pass through (proper join semantics
-                # require token tracking — Phase 3). This is sufficient for
-                # acyclic MVP models.
-                current = _pick_next(ctx, current)
+            next_hops = _route_gateway(ctx, state, token, current, via)
         elif current in model.signal_events:
             sig = model.signal_events[current]
             if sig.duration is not None:
                 yield env.timeout(max(sig.duration.sample(ctx.rng), 0.0))
-            current = _pick_next(ctx, current)
+            next_hops = _pick_successors(ctx, state, current, token.group_id, current)
         else:
-            return
+            break
+
+        if not next_hops:
+            break
+        if len(next_hops) == 1:
+            prev = current
+            current = next_hops[0][0]
+            via = prev
+            token = Token(
+                node_id=current,
+                group_id=next_hops[0][1],
+                token_id=token.token_id,
+                via_node=prev,
+            )
+            continue
+
+        for node_id, group_id in sorted(next_hops, key=lambda x: x[0]):
+            _spawn_token(ctx, state, node_id, group_id, current)
+        break
+
+    state.active_tokens -= 1
+    if state.active_tokens <= 0 and not state.done_event.triggered:
+        state.done_event.succeed(env.now)
 
 
-def _run_activity(ctx: SimulationContext, case_id: str, act: AbstractActivity):
+def _run_activity(
+    ctx: SimulationContext,
+    state: CaseState,
+    token: Token,
+    act: AbstractActivity,
+) -> Any:
     env = ctx.env
     resource = ctx.resources.get(act.resource_id) if act.resource_id else None
     is_manual = act.id in ctx.model.manual_actions
     doc_ids = _documents_for_activity(ctx, act.id)
     docs_serialized = ",".join(doc_ids) if doc_ids else None
+    loops = max(1, int(act.loop_max))
+    mi_count = max(1, int(act.mi_cardinality if act.multi_instance else 1))
 
+    for loop_idx in range(1, loops + 1):
+        if act.multi_instance and not act.mi_sequential and mi_count > 1:
+            workers = []
+            for mi_idx in range(1, mi_count + 1):
+                workers.append(env.process(_run_single_instance(
+                    ctx, state, token, act, resource, is_manual, docs_serialized, loop_idx, mi_idx
+                )))
+            results = yield simpy.events.AllOf(env, workers)
+            for proc, payload in results.items():
+                interrupted, boundary_hops = payload
+                if interrupted:
+                    return boundary_hops
+        else:
+            for mi_idx in range(1, mi_count + 1):
+                interrupted, boundary_hops = yield from _run_single_instance(
+                    ctx, state, token, act, resource, is_manual, docs_serialized, loop_idx, mi_idx
+                )
+                if interrupted:
+                    return boundary_hops
+
+    return _pick_successors(ctx, state, act.id, token.group_id, act.id)
+
+
+def _run_single_instance(
+    ctx: SimulationContext,
+    state: CaseState,
+    token: Token,
+    act: AbstractActivity,
+    resource: simpy.Resource | None,
+    is_manual: bool,
+    docs_serialized: str | None,
+    loop_idx: int,
+    mi_idx: int,
+):
+    env = ctx.env
+    duration = max(act.duration.sample(ctx.rng), 0.0)
+    boundary_defs = _sample_boundaries(ctx, act.id, duration)
     if resource is None:
         start = env.now
-        yield env.timeout(max(act.duration.sample(ctx.rng), 0.0))
+        for sig, t in boundary_defs:
+            if not sig.interrupting and t < duration:
+                env.process(_fire_non_interrupting_boundary(ctx, state, token, sig, t))
+        int_sig, int_time = _pick_interrupting(boundary_defs, duration)
+        if int_sig is not None and int_time < duration:
+            yield env.timeout(int_time)
+            end = env.now
+            _record_activity_trace(
+                ctx, state.case_id, token.token_id, act, start, end, None, None,
+                is_manual, docs_serialized, loop_idx, mi_idx
+            )
+            _record_boundary_trace(ctx, state.case_id, token.token_id, int_sig.id, int_sig.name)
+            return True, _pick_successors(ctx, state, int_sig.id, token.group_id, int_sig.id)
+        yield env.timeout(duration)
         end = env.now
-        ctx.trace.append(TraceRecord(
-            case_id=case_id, node_id=act.id, node_name=act.name, node_type=act.type,
-            start_time=start, end_time=end, resource_id=None,
-            resource_capacity=None,
-            is_manual=is_manual, document_ids=docs_serialized,
-            scenario_id=ctx.scenario_id, replication=ctx.replication,
-        ))
-        return
+        _record_activity_trace(
+            ctx, state.case_id, token.token_id, act, start, end, None, None,
+            is_manual, docs_serialized, loop_idx, mi_idx
+        )
+        return False, []
 
-    # Acquire the resource.
     if isinstance(resource, simpy.PriorityResource):
-        priority = act.priority if act.priority is not None else 0
+        priority = _request_priority(ctx, act, act.resource_id)
         req = resource.request(priority=priority)
     else:
         req = resource.request()
     yield req
     try:
         start = env.now
-        yield env.timeout(max(act.duration.sample(ctx.rng), 0.0))
+        for sig, t in boundary_defs:
+            if not sig.interrupting and t < duration:
+                env.process(_fire_non_interrupting_boundary(ctx, state, token, sig, t))
+        int_sig, int_time = _pick_interrupting(boundary_defs, duration)
+        if int_sig is not None and int_time < duration:
+            yield env.timeout(int_time)
+            end = env.now
+            _record_activity_trace(
+                ctx, state.case_id, token.token_id, act, start, end, act.resource_id,
+                getattr(resource, "capacity", None), is_manual, docs_serialized, loop_idx, mi_idx
+            )
+            _record_boundary_trace(ctx, state.case_id, token.token_id, int_sig.id, int_sig.name)
+            return True, _pick_successors(ctx, state, int_sig.id, token.group_id, int_sig.id)
+        yield env.timeout(duration)
         end = env.now
     finally:
         resource.release(req)
-    ctx.trace.append(TraceRecord(
-        case_id=case_id, node_id=act.id, node_name=act.name, node_type=act.type,
-        start_time=start, end_time=end, resource_id=act.resource_id,
-        resource_capacity=getattr(resource, "capacity", None),
-        is_manual=is_manual, document_ids=docs_serialized,
-        scenario_id=ctx.scenario_id, replication=ctx.replication,
-    ))
+    _record_activity_trace(
+        ctx, state.case_id, token.token_id, act, start, end, act.resource_id,
+        getattr(resource, "capacity", None), is_manual, docs_serialized, loop_idx, mi_idx
+    )
+    return False, []
 
 
-def _pick_next(ctx: SimulationContext, node_id: str) -> str | None:
-    """Return the next node id from `node_id` per BPMN routing semantics."""
+def _route_gateway(
+    ctx: SimulationContext,
+    state: CaseState,
+    token: Token,
+    gateway_id: str,
+    via_node: str | None,
+) -> list[tuple[str, str]]:
+    gw = ctx.model.routing_points[gateway_id]
+    succ = _filter_by_conditions(ctx.model.successors(gateway_id))
+    if gw.direction == "split":
+        if not succ:
+            return []
+        if gw.kind == "exclusive":
+            target = _choose_branch_xor(ctx, succ, gateway_id)
+            return [(target, token.group_id)]
+        if gw.kind == "parallel":
+            group_id = _new_split_group(state, gateway_id)
+            return [(target, group_id) for target, _, _, _ in succ]
+        if gw.kind == "inclusive":
+            selected = _choose_inclusive_branches(ctx, succ)
+            group_id = _new_split_group(state, gateway_id)
+            return [(target, group_id) for target, _, _, _ in selected]
+        target = succ[0][0]
+        return [(target, token.group_id)]
+
+    incoming = state.join_waiting.setdefault((gateway_id, token.group_id), set())
+    if via_node:
+        incoming.add(via_node)
+    predecessors = ctx.model.predecessors(gateway_id)
+    mode, required = _parse_join_activation(gw, predecessors)
+    if _join_ready(mode, required, incoming):
+        state.join_waiting.pop((gateway_id, token.group_id), None)
+        return _pick_successors(ctx, state, gateway_id, token.group_id, gateway_id)
+    return []
+
+
+def _pick_successors(
+    ctx: SimulationContext,
+    state: CaseState,
+    node_id: str,
+    group_id: str,
+    _via_node: str,
+) -> list[tuple[str, str]]:
     succ = ctx.model.successors(node_id)
     if not succ:
-        return None
+        return []
     succ = _filter_by_conditions(succ)
     if not succ:
-        return None
+        return []
+    if len(succ) == 1:
+        return [(succ[0][0], group_id)]
     if node_id in ctx.model.routing_points:
         gw = ctx.model.routing_points[node_id]
-        if gw.kind == "exclusive" and gw.direction == "split":
-            return _choose_branch_xor(ctx, succ, node_id)
         if gw.kind == "parallel" and gw.direction == "split":
-            # MVP: collapse parallel split to first branch. True AND-fork
-            # requires concurrent tokens (Phase 3 work).
-            return succ[0][0]
-    # Default: single outgoing flow (sequence) or first available.
-    if len(succ) == 1:
-        return succ[0][0]
-    return _choose_branch_xor(ctx, succ, node_id)
+            split_group = _new_split_group(state, node_id)
+            return [(target, split_group) for target, _, _, _ in succ]
+        if gw.kind == "inclusive" and gw.direction == "split":
+            split_group = _new_split_group(state, node_id)
+            selected = _choose_inclusive_branches(ctx, succ)
+            return [(target, split_group) for target, _, _, _ in selected]
+        target = _choose_branch_xor(ctx, succ, node_id)
+        return [(target, group_id)]
+    return [(_choose_branch_xor(ctx, succ, node_id), group_id)]
 
 
 def _choose_branch_xor(
@@ -300,6 +490,22 @@ def _choose_branch_xor(
     return succ[idx][0]
 
 
+def _choose_inclusive_branches(
+    ctx: SimulationContext,
+    succ: list[tuple[str, float | None, str | None, bool]],
+) -> list[tuple[str, float | None, str | None, bool]]:
+    true_edges = [edge for edge in succ if _evaluate_condition(edge[2]) is True]
+    if true_edges:
+        return true_edges
+    undecidable = [edge for edge in succ if _evaluate_condition(edge[2]) is None]
+    if undecidable:
+        return undecidable
+    defaults = [edge for edge in succ if edge[3]]
+    if defaults:
+        return defaults
+    return [succ[int(ctx.rng.integers(0, len(succ)))]]
+
+
 def _evaluate_condition(cond: str | None) -> bool | None:
     if cond is None:
         return None
@@ -329,6 +535,156 @@ def _filter_by_conditions(
     # All explicit false: only default flow (if any) remains.
     defaults = [edge for edge in succ if edge[3]]
     return defaults
+
+
+def _new_split_group(state: CaseState, node_id: str) -> str:
+    state.split_seq += 1
+    return f"{node_id}#{state.split_seq}"
+
+
+def _parse_join_activation(
+    gateway: AbstractRoutingPoint,
+    predecessors: list[str],
+) -> tuple[Literal["all", "any"], set[str]]:
+    all_predecessors = set(predecessors)
+    spec = (gateway.or_join_activation or "").strip()
+    if not spec:
+        return "all", all_predecessors
+    normalized = spec.strip().lower()
+    if normalized.startswith("any(") and normalized.endswith(")"):
+        inside = spec[4:-1]
+        refs = {x.strip() for x in inside.replace("|", ",").split(",") if x.strip()}
+        return "any", refs & all_predecessors or all_predecessors
+    if normalized.startswith("all(") and normalized.endswith(")"):
+        inside = spec[4:-1]
+        refs = {x.strip() for x in inside.replace("|", ",").split(",") if x.strip()}
+        return "all", refs & all_predecessors or all_predecessors
+    if "|" in spec:
+        refs = {x.strip() for x in spec.split("|") if x.strip()}
+        return "any", refs & all_predecessors or all_predecessors
+    if "," in spec:
+        refs = {x.strip() for x in spec.split(",") if x.strip()}
+        return "all", refs & all_predecessors or all_predecessors
+    if spec in all_predecessors:
+        return "any", {spec}
+    return "all", all_predecessors
+
+
+def _join_ready(mode: Literal["all", "any"], required: set[str], arrived: set[str]) -> bool:
+    if not required:
+        return True
+    if mode == "any":
+        return any(pred in arrived for pred in required)
+    return required.issubset(arrived)
+
+
+def _sample_boundaries(
+    ctx: SimulationContext,
+    activity_id: str,
+    max_duration: float,
+) -> list[tuple[Any, float]]:
+    sampled: list[tuple[Any, float]] = []
+    for sig in ctx.boundary_events_by_activity.get(activity_id, []):
+        if sig.duration is None:
+            continue
+        dt = max(sig.duration.sample(ctx.rng), 0.0)
+        if dt <= max_duration:
+            sampled.append((sig, dt))
+    return sampled
+
+
+def _pick_interrupting(boundaries: list[tuple[Any, float]], duration: float) -> tuple[Any | None, float]:
+    interrupting = [(sig, t) for sig, t in boundaries if sig.interrupting and t < duration]
+    if not interrupting:
+        return None, duration
+    interrupting.sort(key=lambda x: (x[1], x[0].id))
+    return interrupting[0]
+
+
+def _fire_non_interrupting_boundary(
+    ctx: SimulationContext,
+    state: CaseState,
+    token: Token,
+    sig: Any,
+    wait_time: float,
+):
+    yield ctx.env.timeout(wait_time)
+    if state.completed:
+        return
+    _record_boundary_trace(ctx, state.case_id, token.token_id, sig.id, sig.name)
+    for next_node, next_group in _pick_successors(ctx, state, sig.id, token.group_id, sig.id):
+        _spawn_token(ctx, state, next_node, next_group, sig.id)
+
+
+def _request_priority(ctx: SimulationContext, act: AbstractActivity, resource_id: str | None) -> int:
+    if resource_id is None:
+        return 0
+    policy = ctx.resource_policies.get(resource_id, "fifo")
+    if policy == "priority":
+        return int(act.priority or 0)
+    if policy == "lifo":
+        seq = ctx.lifo_counters.get(resource_id, 0) + 1
+        ctx.lifo_counters[resource_id] = seq
+        return -seq
+    return 0
+
+
+def _record_activity_trace(
+    ctx: SimulationContext,
+    case_id: str,
+    token_id: str,
+    act: AbstractActivity,
+    start: float,
+    end: float,
+    resource_id: str | None,
+    resource_capacity: int | None,
+    is_manual: bool,
+    docs_serialized: str | None,
+    loop_idx: int,
+    mi_idx: int,
+) -> None:
+    ctx.trace.append(TraceRecord(
+        case_id=case_id,
+        node_id=act.id,
+        node_name=act.name,
+        node_type=act.type,
+        start_time=start,
+        end_time=end,
+        resource_id=resource_id,
+        resource_capacity=resource_capacity,
+        is_manual=is_manual,
+        document_ids=docs_serialized,
+        scenario_id=ctx.scenario_id,
+        replication=ctx.replication,
+        token_id=token_id,
+        loop_iteration=loop_idx,
+        mi_index=mi_idx,
+    ))
+
+
+def _record_boundary_trace(
+    ctx: SimulationContext,
+    case_id: str,
+    token_id: str,
+    boundary_id: str,
+    boundary_name: str,
+) -> None:
+    ctx.trace.append(TraceRecord(
+        case_id=case_id,
+        node_id=boundary_id,
+        node_name=boundary_name or boundary_id,
+        node_type="boundaryEvent",
+        start_time=ctx.env.now,
+        end_time=ctx.env.now,
+        resource_id=None,
+        resource_capacity=None,
+        is_manual=False,
+        document_ids=None,
+        scenario_id=ctx.scenario_id,
+        replication=ctx.replication,
+        token_id=token_id,
+        boundary_event_id=boundary_id,
+    ))
 
 
 def _documents_for_activity(ctx: SimulationContext, activity_id: str) -> list[str]:

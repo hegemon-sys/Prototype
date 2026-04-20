@@ -22,13 +22,13 @@ Phase 1 coverage (per the approved plan):
     R18 resource capacity is a positive integer
     R25 ValidationMetadata block is present
 
-  NOT_IMPLEMENTED (Phase 3):
-    R6  activity atomicity (expert judgement)
-    R11 OR-Join runtime activation semantics
-    R12 multi-instance activities
-    R13 boundary events semantics
-    R14 bounded loops
-    R26 external formal verification (model checking)
+  PHASE 3:
+    R6  activity atomicity (review-oriented warning)
+    R11 OR-Join activation specification for inclusive joins
+    R12 multi-instance activities are explicitly parameterised
+    R13 boundary events are structurally valid
+    R14 explicit loop bounds are valid where declared
+    R26 external formal verification status is recorded
 """
 
 from __future__ import annotations
@@ -144,6 +144,20 @@ def _r2_reachable_from_start(t: Tables) -> RuleResult:
             continue
         visited.add(n)
         stack.extend(succ.get(n, []))
+    # Boundary events are reachable through their attached activity, even if
+    # they do not have an incoming sequenceFlow edge in BPMN XML.
+    boundary_map = t.events[t.events["kind"] == "boundary"][["id", "attached_to"]]
+    for _, row in boundary_map.iterrows():
+        boundary_id = row["id"]
+        attached_to = row.get("attached_to")
+        if attached_to in visited:
+            stack = [boundary_id]
+            while stack:
+                n = stack.pop()
+                if n in visited:
+                    continue
+                visited.add(n)
+                stack.extend(succ.get(n, []))
     all_ids = _all_node_ids(t)
     unreachable = all_ids - visited
     if unreachable:
@@ -320,6 +334,70 @@ def _r23_referential_integrity(t: Tables) -> RuleResult:
     return RuleResult("R23", "PASS", "blocking", "All id references resolve")
 
 
+def _r11_or_join_activation(t: Tables) -> RuleResult:
+    joins = t.gateways[
+        (t.gateways["kind"] == "inclusive") & (t.gateways["direction"] == "join")
+    ]
+    if joins.empty:
+        return RuleResult("R11", "PASS", "blocking", "No inclusive joins detected")
+    missing = joins[
+        joins["or_join_activation"].fillna("").astype(str).str.strip() == ""
+    ]["id"].tolist()
+    if missing:
+        return RuleResult("R11", "FAIL", "blocking",
+                          f"Inclusive join(s) without ORJoinActivation: {missing}")
+    return RuleResult("R11", "PASS", "blocking",
+                      f"ORJoinActivation defined for {len(joins)} inclusive join(s)")
+
+
+def _r12_multi_instance_parameters(t: Tables) -> RuleResult:
+    if "multi_instance" not in t.activities.columns:
+        return RuleResult("R12", "PASS", "blocking", "No multi-instance declarations in activity table")
+    mi = t.activities[t.activities["multi_instance"].fillna(False).astype(bool)]
+    if mi.empty:
+        return RuleResult("R12", "PASS", "blocking", "No multi-instance activities declared")
+    bad = mi[mi["mi_cardinality"].fillna(0).astype(int) < 1]["id"].tolist()
+    if bad:
+        return RuleResult("R12", "FAIL", "blocking",
+                          f"Multi-instance activities require mi_cardinality >= 1: {bad}")
+    return RuleResult("R12", "PASS", "blocking",
+                      f"Multi-instance activities validated: {len(mi)}")
+
+
+def _r13_boundary_events(t: Tables) -> RuleResult:
+    boundaries = t.events[t.events["kind"] == "boundary"]
+    if boundaries.empty:
+        return RuleResult("R13", "PASS", "blocking", "No boundary events declared")
+    activity_ids = set(t.activities["id"].dropna().tolist())
+    problems: list[str] = []
+    for _, row in boundaries.iterrows():
+        attached = row.get("attached_to")
+        trigger = row.get("trigger")
+        if not isinstance(attached, str) or not attached:
+            problems.append(f"{row['id']}: missing attachedToRef")
+        elif attached not in activity_ids:
+            problems.append(f"{row['id']}: attachedToRef '{attached}' does not reference an activity")
+        if not isinstance(trigger, str) or not trigger.strip():
+            problems.append(f"{row['id']}: missing event trigger definition")
+    if problems:
+        return RuleResult("R13", "FAIL", "blocking", "; ".join(problems[:5]))
+    return RuleResult("R13", "PASS", "blocking",
+                      f"Boundary events validated: {len(boundaries)}")
+
+
+def _r14_bounded_loops(t: Tables) -> RuleResult:
+    if "loop_max" not in t.activities.columns:
+        return RuleResult("R14", "PASS", "blocking", "No explicit loop bounds in activity table")
+    explicit = t.activities[t.activities["loop_max"].fillna(1).astype(int) != 1]
+    if explicit.empty:
+        return RuleResult("R14", "PASS", "blocking", "No explicit loop bounds declared")
+    bad = explicit[explicit["loop_max"].fillna(0).astype(int) < 1]["id"].tolist()
+    if bad:
+        return RuleResult("R14", "FAIL", "blocking", f"Invalid loop_max values: {bad}")
+    return RuleResult("R14", "PASS", "blocking",
+                      f"Explicit loop bounds validated: {len(explicit)}")
+
+
 # --- warning-only rules ----------------------------------------------------
 
 def _r5_task_names(t: Tables) -> RuleResult:
@@ -374,16 +452,34 @@ def _r25_validation_metadata(t: Tables) -> RuleResult:
                       f"ValidationMetadata keys: {sorted(t.validation_metadata)}")
 
 
-# --- not implemented (Phase 3) ---------------------------------------------
+def _r6_activity_atomicity(t: Tables) -> RuleResult:
+    # Atomicity requires domain-level judgement. We require explicit sign-off
+    # metadata when teams decide to enforce it.
+    status = str(t.validation_metadata.get("AtomicityReview", "")).strip().lower()
+    if status in {"ok", "approved", "pass"}:
+        return RuleResult("R6", "PASS", "warning", "AtomicityReview sign-off is present")
+    return RuleResult(
+        "R6",
+        "WARN",
+        "warning",
+        "Atomicity requires expert review; add ValidationMetadata.AtomicityReview=approved to sign off",
+    )
 
-_NOT_IMPLEMENTED: list[tuple[str, str]] = [
-    ("R6", "Activity atomicity — expert judgement, not automated (Phase 3)"),
-    ("R11", "OR-Join runtime activation — Phase 3 runtime work"),
-    ("R12", "Multi-instance activities — Phase 3"),
-    ("R13", "Boundary events semantics — Phase 3"),
-    ("R14", "Bounded loops — Phase 3"),
-    ("R26", "External formal verification (model checking) — out of prototype scope"),
-]
+
+def _r26_external_verification(t: Tables) -> RuleResult:
+    status = str(t.validation_metadata.get("FormalVerificationStatus", "")).strip().lower()
+    tool = str(t.validation_metadata.get("FormalVerificationTool", "")).strip()
+    if status in {"pass", "ok", "verified"}:
+        msg = "External verification status is recorded as PASS"
+        if tool:
+            msg += f" ({tool})"
+        return RuleResult("R26", "PASS", "warning", msg)
+    return RuleResult(
+        "R26",
+        "WARN",
+        "warning",
+        "External formal verification result is not recorded (add FormalVerificationStatus/Tool metadata)",
+    )
 
 
 BLOCKING_RULES: list[Callable[[Tables], RuleResult]] = [
@@ -397,6 +493,10 @@ BLOCKING_RULES: list[Callable[[Tables], RuleResult]] = [
     _r21_scenario_parameters,
     _r22_xml_valid,
     _r23_referential_integrity,
+    _r11_or_join_activation,
+    _r12_multi_instance_parameters,
+    _r13_boundary_events,
+    _r14_bounded_loops,
 ]
 
 WARNING_RULES: list[Callable[[Tables], RuleResult]] = [
@@ -406,16 +506,16 @@ WARNING_RULES: list[Callable[[Tables], RuleResult]] = [
     _r10_no_duplicate_flows,
     _r18_resource_capacity,
     _r25_validation_metadata,
+    _r6_activity_atomicity,
+    _r26_external_verification,
 ]
 
 
 def validate(tables: Tables) -> ValidationReport:
-    """Run the Phase 1 validator on a Tables container."""
+    """Run the validator on a Tables container."""
     report = ValidationReport()
     for rule in BLOCKING_RULES:
         report.add(rule(tables))
     for rule in WARNING_RULES:
         report.add(rule(tables))
-    for rule_id, msg in _NOT_IMPLEMENTED:
-        report.add(RuleResult(rule_id, "SKIPPED", "info", f"TODO Phase 3: {msg}"))
     return report

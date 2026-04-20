@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:bpsim="http://www.bpsim.org/schemas/2.0"
+    xmlns:ssot="http://vkr.ssot-sim/schemas/ext/1.0"
+    id="Definitions_Phase3"
+    targetNamespace="http://ssot-sim/vkr/phase3">
+
+  <bpmn:extensionElements>
+    <ssot:ValidationMetadata>
+      <Author>Phase3 Tests</Author>
+      <Version>1.0</Version>
+      <AtomicityReview>approved</AtomicityReview>
+      <FormalVerificationStatus>pass</FormalVerificationStatus>
+      <FormalVerificationTool>mock-checker</FormalVerificationTool>
+    </ssot:ValidationMetadata>
+    <bpsim:BPSimData>
+      <bpsim:Scenario id="Scenario_Phase3" name="Phase3" base="true">
+        <bpsim:ScenarioParameters>
+          <bpsim:Duration>200</bpsim:Duration>
+          <bpsim:Seed>17</bpsim:Seed>
+          <bpsim:Replications>1</bpsim:Replications>
+          <bpsim:RunMode>ncases</bpsim:RunMode>
+          <bpsim:TargetCases>2</bpsim:TargetCases>
+        </bpsim:ScenarioParameters>
+
+        <bpsim:ElementParameters elementRef="Start_Phase3">
+          <bpsim:ControlParameters>
+            <bpsim:InterTriggerTimer>
+              <bpsim:DeterministicDistribution value="0"/>
+            </bpsim:InterTriggerTimer>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Task_Main">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:DeterministicDistribution value="6"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Task_A">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:DeterministicDistribution value="3"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Task_B">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:DeterministicDistribution value="2"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Task_Escalate">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:DeterministicDistribution value="1"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Task_Finalize">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:DeterministicDistribution value="1"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Boundary_Timer_Main">
+          <bpsim:ControlParameters>
+            <bpsim:InterTriggerTimer>
+              <bpsim:DeterministicDistribution value="1"/>
+            </bpsim:InterTriggerTimer>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Lane_Phase3">
+          <bpsim:ResourceParameters>
+            <bpsim:Quantity>2</bpsim:Quantity>
+          </bpsim:ResourceParameters>
+        </bpsim:ElementParameters>
+      </bpsim:Scenario>
+    </bpsim:BPSimData>
+    <ssot:ResourcePolicy resourceRef="Lane_Phase3" strategy="LIFO"/>
+    <ssot:ORJoinActivation gatewayRef="GW_OR_Join">any(Task_A|Task_B|Task_Escalate)</ssot:ORJoinActivation>
+  </bpmn:extensionElements>
+
+  <bpmn:process id="Process_Phase3" isExecutable="false">
+    <bpmn:laneSet id="LaneSet_Phase3">
+      <bpmn:lane id="Lane_Phase3" name="Ops">
+        <bpmn:flowNodeRef>Start_Phase3</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_Main</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Boundary_Timer_Main</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GW_OR_Split</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_A</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_B</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_Escalate</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GW_OR_Join</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_Finalize</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End_Phase3</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+
+    <bpmn:startEvent id="Start_Phase3" name="Start"/>
+    <bpmn:task id="Task_Main" name="Main work"/>
+    <bpmn:boundaryEvent id="Boundary_Timer_Main" name="Escalation timer" attachedToRef="Task_Main" cancelActivity="false">
+      <bpmn:timerEventDefinition/>
+    </bpmn:boundaryEvent>
+    <bpmn:inclusiveGateway id="GW_OR_Split" name="Split"/>
+    <bpmn:task id="Task_A" name="Branch A">
+      <bpmn:standardLoopCharacteristics loopMaximum="2"/>
+    </bpmn:task>
+    <bpmn:task id="Task_B" name="Branch B">
+      <bpmn:multiInstanceLoopCharacteristics isSequential="false">
+        <bpmn:loopCardinality>2</bpmn:loopCardinality>
+      </bpmn:multiInstanceLoopCharacteristics>
+    </bpmn:task>
+    <bpmn:task id="Task_Escalate" name="Escalate"/>
+    <bpmn:inclusiveGateway id="GW_OR_Join" name="Join"/>
+    <bpmn:task id="Task_Finalize" name="Finalize"/>
+    <bpmn:endEvent id="End_Phase3" name="Done"/>
+
+    <bpmn:sequenceFlow id="Flow_Start_Main" sourceRef="Start_Phase3" targetRef="Task_Main"/>
+    <bpmn:sequenceFlow id="Flow_Main_OR" sourceRef="Task_Main" targetRef="GW_OR_Split"/>
+    <bpmn:sequenceFlow id="Flow_Boundary_Esc" sourceRef="Boundary_Timer_Main" targetRef="Task_Escalate"/>
+    <bpmn:sequenceFlow id="Flow_OR_A" sourceRef="GW_OR_Split" targetRef="Task_A"/>
+    <bpmn:sequenceFlow id="Flow_OR_B" sourceRef="GW_OR_Split" targetRef="Task_B"/>
+    <bpmn:sequenceFlow id="Flow_A_Join" sourceRef="Task_A" targetRef="GW_OR_Join"/>
+    <bpmn:sequenceFlow id="Flow_B_Join" sourceRef="Task_B" targetRef="GW_OR_Join"/>
+    <bpmn:sequenceFlow id="Flow_Esc_Join" sourceRef="Task_Escalate" targetRef="GW_OR_Join"/>
+    <bpmn:sequenceFlow id="Flow_Join_Finalize" sourceRef="GW_OR_Join" targetRef="Task_Finalize"/>
+    <bpmn:sequenceFlow id="Flow_Finalize_End" sourceRef="Task_Finalize" targetRef="End_Phase3"/>
+  </bpmn:process>
+
+</bpmn:definitions>

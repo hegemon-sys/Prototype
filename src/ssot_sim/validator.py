@@ -1,0 +1,421 @@
+"""Validator for the SSoT artifact (VKR 2.5.4, Stage 2 of transformation).
+
+Phase 1 coverage (per the approved plan):
+
+  IMPLEMENTED (blocking):
+    R1  single startEvent + at least one endEvent
+    R2  every element reachable from start
+    R3  every element reaches an end; no dangling sequence flows
+    R4  unique ids across activities, gateways, events, flows
+    R15 each activity has TimeParameters (processing time distribution)
+    R16 XOR split: outgoing probabilities sum to 1.0 (tolerance 1e-3)
+    R17 each activity either has explicit resource or inherits one via lane
+    R21 ScenarioParameters present (duration, seed, replications)
+    R22 XML parses (checked by the parser; here just a marker)
+    R23 referential integrity: every id reference targets an existing element
+
+  WARNING_ONLY:
+    R5  task has a non-empty name
+    R7  no subProcess inside the current process
+    R9  gateway kind is declared (exclusive/parallel/inclusive)
+    R10 sequence flows between the same pair are not duplicated
+    R18 resource capacity is a positive integer
+    R25 ValidationMetadata block is present
+
+  NOT_IMPLEMENTED (Phase 3):
+    R6  activity atomicity (expert judgement)
+    R11 OR-Join runtime activation semantics
+    R12 multi-instance activities
+    R13 boundary events semantics
+    R14 bounded loops
+    R26 external formal verification (model checking)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Literal
+
+import pandas as pd
+
+from .model.tables import Tables
+
+
+Status = Literal["PASS", "FAIL", "WARN", "SKIPPED"]
+Severity = Literal["blocking", "warning", "info"]
+
+
+@dataclass
+class RuleResult:
+    rule_id: str
+    status: Status
+    severity: Severity
+    message: str
+
+    def is_blocking_failure(self) -> bool:
+        return self.severity == "blocking" and self.status == "FAIL"
+
+
+@dataclass
+class ValidationReport:
+    results: list[RuleResult] = field(default_factory=list)
+
+    def add(self, rr: RuleResult) -> None:
+        self.results.append(rr)
+
+    def is_blocking(self) -> bool:
+        return any(r.is_blocking_failure() for r in self.results)
+
+    def summary(self) -> dict[str, int]:
+        c = {"PASS": 0, "FAIL": 0, "WARN": 0, "SKIPPED": 0}
+        for r in self.results:
+            c[r.status] = c.get(r.status, 0) + 1
+        return c
+
+    def render(self, hint: str | None = None) -> str:
+        lines = []
+        for r in self.results:
+            lines.append(f"[{r.status:<7}] {r.rule_id:<4} ({r.severity}) — {r.message}")
+        s = self.summary()
+        lines.append(
+            f"\nTotal: PASS={s['PASS']} FAIL={s['FAIL']} "
+            f"WARN={s['WARN']} SKIPPED={s['SKIPPED']}"
+        )
+        if hint:
+            lines.append("")
+            lines.append(hint)
+        return "\n".join(lines)
+
+    def parameter_gaps(self) -> list[str]:
+        """Return the set of failing rule ids that signal missing BPSim
+        parameters (R15 = TimeParameters, R16 = XOR probabilities,
+        R21 = Scenario block)."""
+        return [r.rule_id for r in self.results
+                if r.status == "FAIL" and r.rule_id in {"R15", "R16", "R21"}]
+
+
+# --- rules -----------------------------------------------------------------
+
+def _r1_start_end(t: Tables) -> RuleResult:
+    starts = t.events[t.events["kind"] == "start"]
+    ends = t.events[t.events["kind"] == "end"]
+    if len(starts) != 1:
+        return RuleResult("R1", "FAIL", "blocking",
+                          f"Expected exactly one startEvent, found {len(starts)}")
+    if len(ends) < 1:
+        return RuleResult("R1", "FAIL", "blocking", "No endEvent declared")
+    return RuleResult("R1", "PASS", "blocking",
+                      f"1 start, {len(ends)} end event(s)")
+
+
+def _all_node_ids(t: Tables) -> set[str]:
+    ids: set[str] = set()
+    ids.update(t.activities["id"].dropna().tolist())
+    ids.update(t.gateways["id"].dropna().tolist())
+    ids.update(t.events["id"].dropna().tolist())
+    return ids
+
+
+def _successors(t: Tables) -> dict[str, list[str]]:
+    m: dict[str, list[str]] = {}
+    for _, row in t.flows.iterrows():
+        m.setdefault(row["source_id"], []).append(row["target_id"])
+    return m
+
+
+def _predecessors(t: Tables) -> dict[str, list[str]]:
+    m: dict[str, list[str]] = {}
+    for _, row in t.flows.iterrows():
+        m.setdefault(row["target_id"], []).append(row["source_id"])
+    return m
+
+
+def _r2_reachable_from_start(t: Tables) -> RuleResult:
+    starts = t.events[t.events["kind"] == "start"]["id"].tolist()
+    if not starts:
+        return RuleResult("R2", "SKIPPED", "blocking",
+                          "No startEvent — reachability skipped (see R1)")
+    succ = _successors(t)
+    visited: set[str] = set()
+    stack = list(starts)
+    while stack:
+        n = stack.pop()
+        if n in visited:
+            continue
+        visited.add(n)
+        stack.extend(succ.get(n, []))
+    all_ids = _all_node_ids(t)
+    unreachable = all_ids - visited
+    if unreachable:
+        return RuleResult("R2", "FAIL", "blocking",
+                          f"Unreachable from start: {sorted(unreachable)}")
+    return RuleResult("R2", "PASS", "blocking",
+                      f"All {len(all_ids)} nodes reachable from start")
+
+
+def _r3_reaches_end(t: Tables) -> RuleResult:
+    ends = t.events[t.events["kind"] == "end"]["id"].tolist()
+    if not ends:
+        return RuleResult("R3", "SKIPPED", "blocking",
+                          "No endEvent — co-reachability skipped (see R1)")
+    pred = _predecessors(t)
+    visited: set[str] = set()
+    stack = list(ends)
+    while stack:
+        n = stack.pop()
+        if n in visited:
+            continue
+        visited.add(n)
+        stack.extend(pred.get(n, []))
+    all_ids = _all_node_ids(t)
+    dead = all_ids - visited
+    if dead:
+        return RuleResult("R3", "FAIL", "blocking",
+                          f"Cannot reach an endEvent: {sorted(dead)}")
+    return RuleResult("R3", "PASS", "blocking",
+                      "All nodes can reach some end")
+
+
+def _r4_unique_ids(t: Tables) -> RuleResult:
+    ids: list[str] = []
+    for df in (t.activities, t.gateways, t.events, t.flows):
+        ids.extend(df["id"].dropna().tolist())
+    dup = {i for i in ids if ids.count(i) > 1}
+    if dup:
+        return RuleResult("R4", "FAIL", "blocking",
+                          f"Duplicate ids: {sorted(dup)}")
+    return RuleResult("R4", "PASS", "blocking",
+                      f"All {len(ids)} ids are unique")
+
+
+def _r15_time_parameters(t: Tables) -> RuleResult:
+    missing = t.activities[t.activities["time_distribution"].isna()]["id"].tolist()
+    if missing:
+        return RuleResult("R15", "FAIL", "blocking",
+                          f"Activities without TimeParameters: {missing}")
+    return RuleResult("R15", "PASS", "blocking",
+                      f"All {len(t.activities)} activities have TimeParameters")
+
+
+def _r16_xor_probabilities(t: Tables) -> RuleResult:
+    tol = 1e-3
+    problems: list[str] = []
+    xor_splits = t.gateways[
+        (t.gateways["kind"] == "exclusive") & (t.gateways["direction"] == "split")
+    ]
+    for _, gw in xor_splits.iterrows():
+        out = t.flows[t.flows["source_id"] == gw["id"]]
+        if len(out) <= 1:
+            continue
+        probs = out["probability"].dropna().astype(float).tolist()
+        is_default = out["is_default"].fillna(False).astype(bool).tolist()
+        # If a default is declared, the remaining flows' probabilities should
+        # sum to <= 1.0 + tol (the default flow carries the residual).
+        has_default = any(is_default)
+        total = sum(probs)
+        if has_default:
+            if total > 1.0 + tol:
+                problems.append(f"{gw['id']}: probabilities sum to {total:.3f} (>1)")
+        else:
+            if abs(total - 1.0) > tol:
+                problems.append(
+                    f"{gw['id']}: probabilities sum to {total:.3f}, expected 1.0"
+                )
+    if problems:
+        return RuleResult("R16", "FAIL", "blocking", "; ".join(problems))
+    return RuleResult("R16", "PASS", "blocking",
+                      f"XOR splits checked: {len(xor_splits)}")
+
+
+def _r17_resource_binding(t: Tables) -> RuleResult:
+    if t.resources.empty:
+        return RuleResult("R17", "FAIL", "blocking",
+                          "No resources declared (neither <bpmn:resource> nor lanes)")
+    resource_ids = set(t.resources["id"].tolist())
+    missing: list[str] = []
+    for _, act in t.activities.iterrows():
+        rref = act.get("resource_ref")
+        lane = act.get("lane_id")
+        if isinstance(rref, str) and rref in resource_ids:
+            continue
+        if isinstance(lane, str) and lane in resource_ids:
+            continue
+        missing.append(act["id"])
+    if missing:
+        return RuleResult("R17", "FAIL", "blocking",
+                          f"Activities without resource binding: {missing}")
+    return RuleResult("R17", "PASS", "blocking",
+                      f"All {len(t.activities)} activities have a resource binding")
+
+
+def _r21_scenario_parameters(t: Tables) -> RuleResult:
+    if t.scenarios.empty:
+        return RuleResult("R21", "FAIL", "blocking", "No scenarios declared")
+    # Need at least one base scenario with seed/replications and either
+    # duration (horizon mode) or target_cases (case-target modes).
+    base = t.scenarios[t.scenarios["is_base"].fillna(False).astype(bool)]
+    if base.empty:
+        base = t.scenarios.head(1)
+    row = base.iloc[0]
+    run_mode_raw = row.get("run_mode")
+    run_mode = "horizon" if run_mode_raw is None or (isinstance(run_mode_raw, float) and pd.isna(run_mode_raw)) else str(run_mode_raw)
+    run_mode = run_mode.strip().lower()
+    aliases = {
+        "horizon": "horizon",
+        "duration": "horizon",
+        "ncases": "ncases",
+        "n_cases": "ncases",
+        "throughput_until_n": "throughput_until_n",
+        "throughput": "throughput_until_n",
+    }
+    mode = aliases.get(run_mode)
+    if mode is None:
+        return RuleResult("R21", "FAIL", "blocking", f"Unknown run_mode: '{run_mode_raw}'")
+    required = {"seed": row.get("seed"), "replications": row.get("replications")}
+    if mode == "horizon":
+        required["duration"] = row.get("duration")
+    else:
+        required["target_cases"] = row.get("target_cases")
+    missing = [k for k, v in required.items() if v is None or (isinstance(v, float) and pd.isna(v))]
+    if missing:
+        return RuleResult("R21", "FAIL", "blocking",
+                          f"Base scenario missing fields for mode '{mode}': {missing}")
+    return RuleResult("R21", "PASS", "blocking",
+                      f"Base scenario '{row['id']}' is valid for mode '{mode}'")
+
+
+def _r22_xml_valid(_: Tables) -> RuleResult:
+    # If we got here, lxml parse succeeded.
+    return RuleResult("R22", "PASS", "blocking", "XML parsed successfully")
+
+
+def _r23_referential_integrity(t: Tables) -> RuleResult:
+    all_ids = _all_node_ids(t)
+    problems: list[str] = []
+    for _, f in t.flows.iterrows():
+        if f["source_id"] not in all_ids:
+            problems.append(f"flow {f['id']}: sourceRef '{f['source_id']}' missing")
+        if f["target_id"] not in all_ids:
+            problems.append(f"flow {f['id']}: targetRef '{f['target_id']}' missing")
+    # Resource refs on activities
+    resource_ids = set(t.resources["id"].tolist())
+    for _, a in t.activities.iterrows():
+        rref = a.get("resource_ref")
+        if isinstance(rref, str) and rref and rref not in resource_ids:
+            problems.append(f"activity {a['id']}: resource_ref '{rref}' missing")
+    for _, d in t.documents.iterrows():
+        src = d.get("source_activity")
+        tgt = d.get("target_activity")
+        if isinstance(src, str) and src and src not in all_ids:
+            problems.append(f"document {d['id']}: source_activity '{src}' missing")
+        if isinstance(tgt, str) and tgt and tgt not in all_ids:
+            problems.append(f"document {d['id']}: target_activity '{tgt}' missing")
+        obj_ref = d.get("object_ref")
+        if isinstance(obj_ref, str) and obj_ref:
+            doc_ids = set(t.documents["id"].tolist())
+            if obj_ref not in doc_ids:
+                problems.append(f"document {d['id']}: object_ref '{obj_ref}' missing")
+    if problems:
+        return RuleResult("R23", "FAIL", "blocking", "; ".join(problems[:5]))
+    return RuleResult("R23", "PASS", "blocking", "All id references resolve")
+
+
+# --- warning-only rules ----------------------------------------------------
+
+def _r5_task_names(t: Tables) -> RuleResult:
+    unnamed = t.activities[t.activities["name"].fillna("") == ""]["id"].tolist()
+    if unnamed:
+        return RuleResult("R5", "WARN", "warning",
+                          f"Activities without name: {unnamed}")
+    return RuleResult("R5", "PASS", "warning", "All activities named")
+
+
+def _r7_no_subprocess(t: Tables) -> RuleResult:
+    subs = t.activities[t.activities["type"].str.contains("subProcess", case=False, na=False)]
+    if not subs.empty:
+        return RuleResult("R7", "WARN", "warning",
+                          f"subProcess nodes present (MVP treats as task): {subs['id'].tolist()}")
+    return RuleResult("R7", "PASS", "warning", "No subProcess nodes")
+
+
+def _r9_gateway_kind(t: Tables) -> RuleResult:
+    unknown = t.gateways[~t.gateways["kind"].isin(["exclusive", "parallel", "inclusive"])]
+    if not unknown.empty:
+        return RuleResult("R9", "WARN", "warning",
+                          f"Unknown gateway kinds: {unknown['id'].tolist()}")
+    return RuleResult("R9", "PASS", "warning",
+                      f"All {len(t.gateways)} gateways typed")
+
+
+def _r10_no_duplicate_flows(t: Tables) -> RuleResult:
+    dup = t.flows.groupby(["source_id", "target_id"]).size()
+    dup = dup[dup > 1]
+    if not dup.empty:
+        pairs = [f"{s}->{t_}" for (s, t_) in dup.index.tolist()]
+        return RuleResult("R10", "WARN", "warning",
+                          f"Duplicate flow pairs: {pairs}")
+    return RuleResult("R10", "PASS", "warning", "No duplicate flow pairs")
+
+
+def _r18_resource_capacity(t: Tables) -> RuleResult:
+    bad = t.resources[t.resources["capacity"].fillna(0).astype(int) < 1]["id"].tolist()
+    if bad:
+        return RuleResult("R18", "WARN", "warning",
+                          f"Resources with non-positive capacity: {bad}")
+    return RuleResult("R18", "PASS", "warning",
+                      f"All {len(t.resources)} resources have positive capacity")
+
+
+def _r25_validation_metadata(t: Tables) -> RuleResult:
+    if not t.validation_metadata:
+        return RuleResult("R25", "WARN", "warning",
+                          "No <ssot:ValidationMetadata> block (recommended by VKR 2.4.4)")
+    return RuleResult("R25", "PASS", "warning",
+                      f"ValidationMetadata keys: {sorted(t.validation_metadata)}")
+
+
+# --- not implemented (Phase 3) ---------------------------------------------
+
+_NOT_IMPLEMENTED: list[tuple[str, str]] = [
+    ("R6", "Activity atomicity — expert judgement, not automated (Phase 3)"),
+    ("R11", "OR-Join runtime activation — Phase 3 runtime work"),
+    ("R12", "Multi-instance activities — Phase 3"),
+    ("R13", "Boundary events semantics — Phase 3"),
+    ("R14", "Bounded loops — Phase 3"),
+    ("R26", "External formal verification (model checking) — out of prototype scope"),
+]
+
+
+BLOCKING_RULES: list[Callable[[Tables], RuleResult]] = [
+    _r1_start_end,
+    _r2_reachable_from_start,
+    _r3_reaches_end,
+    _r4_unique_ids,
+    _r15_time_parameters,
+    _r16_xor_probabilities,
+    _r17_resource_binding,
+    _r21_scenario_parameters,
+    _r22_xml_valid,
+    _r23_referential_integrity,
+]
+
+WARNING_RULES: list[Callable[[Tables], RuleResult]] = [
+    _r5_task_names,
+    _r7_no_subprocess,
+    _r9_gateway_kind,
+    _r10_no_duplicate_flows,
+    _r18_resource_capacity,
+    _r25_validation_metadata,
+]
+
+
+def validate(tables: Tables) -> ValidationReport:
+    """Run the Phase 1 validator on a Tables container."""
+    report = ValidationReport()
+    for rule in BLOCKING_RULES:
+        report.add(rule(tables))
+    for rule in WARNING_RULES:
+        report.add(rule(tables))
+    for rule_id, msg in _NOT_IMPLEMENTED:
+        report.add(RuleResult(rule_id, "SKIPPED", "info", f"TODO Phase 3: {msg}"))
+    return report

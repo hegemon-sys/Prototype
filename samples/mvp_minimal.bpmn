@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:bpsim="http://www.bpsim.org/schemas/2.0"
+    xmlns:ssot="http://vkr.ssot-sim/schemas/ext/1.0"
+    id="Definitions_MVP_Minimal"
+    targetNamespace="http://ssot-sim/vkr/mvp">
+
+  <bpmn:extensionElements>
+    <ssot:ValidationMetadata>
+      <Author>VKR MVP</Author>
+      <Version>1.0</Version>
+    </ssot:ValidationMetadata>
+    <bpsim:BPSimData>
+      <bpsim:Scenario id="Scenario_MVP" name="MVP Base" base="true">
+        <bpsim:ScenarioParameters>
+          <bpsim:Duration>36000</bpsim:Duration>
+          <bpsim:Seed>123</bpsim:Seed>
+          <bpsim:Replications>100</bpsim:Replications>
+          <bpsim:Warmup>0</bpsim:Warmup>
+          <bpsim:RunMode>ncases</bpsim:RunMode>
+          <bpsim:TargetCases>1</bpsim:TargetCases>
+        </bpsim:ScenarioParameters>
+
+        <bpsim:ElementParameters elementRef="Start_1">
+          <bpsim:ControlParameters>
+            <bpsim:InterTriggerTimer>
+              <bpsim:DeterministicDistribution value="0"/>
+            </bpsim:InterTriggerTimer>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Task_Prepare">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:NormalDistribution mean="120" standardDeviation="20"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Task_AutoCheck">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:TriangularDistribution min="30" mode="60" max="120"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Task_ManualApprove">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:UniformDistribution min="80" max="160"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Flow_Xor_Auto">
+          <bpsim:ControlParameters>
+            <bpsim:Probability>0.7</bpsim:Probability>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Flow_Xor_Manual">
+          <bpsim:ControlParameters>
+            <bpsim:Probability>0.3</bpsim:Probability>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Lane_Operations">
+          <bpsim:ResourceParameters>
+            <bpsim:Quantity>1</bpsim:Quantity>
+          </bpsim:ResourceParameters>
+        </bpsim:ElementParameters>
+      </bpsim:Scenario>
+    </bpsim:BPSimData>
+    <ssot:ResourcePolicy resourceRef="Lane_Operations" strategy="FIFO"/>
+  </bpmn:extensionElements>
+
+  <bpmn:process id="Process_MVP_Minimal" isExecutable="false">
+    <bpmn:laneSet id="LaneSet_1">
+      <bpmn:lane id="Lane_Operations" name="Operations">
+        <bpmn:flowNodeRef>Start_1</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_Prepare</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GW_Decision</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_AutoCheck</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_ManualApprove</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End_1</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+
+    <bpmn:dataObject id="Doc_Request" name="Request"/>
+    <bpmn:dataObjectReference id="Doc_RequestRef" name="RequestRef" dataObjectRef="Doc_Request"/>
+
+    <bpmn:startEvent id="Start_1" name="Start"/>
+    <bpmn:task id="Task_Prepare" name="Prepare request">
+      <bpmn:dataOutputAssociation id="DOA_1">
+        <bpmn:targetRef>Doc_RequestRef</bpmn:targetRef>
+      </bpmn:dataOutputAssociation>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="GW_Decision" name="Auto?"/>
+    <bpmn:userTask id="Task_AutoCheck" name="Auto check"/>
+    <bpmn:manualTask id="Task_ManualApprove" name="Manual approve"/>
+    <bpmn:endEvent id="End_1" name="Done"/>
+
+    <bpmn:sequenceFlow id="Flow_Start_Prepare" sourceRef="Start_1" targetRef="Task_Prepare"/>
+    <bpmn:sequenceFlow id="Flow_Prepare_Xor" sourceRef="Task_Prepare" targetRef="GW_Decision"/>
+    <bpmn:sequenceFlow id="Flow_Xor_Auto" sourceRef="GW_Decision" targetRef="Task_AutoCheck"/>
+    <bpmn:sequenceFlow id="Flow_Xor_Manual" sourceRef="GW_Decision" targetRef="Task_ManualApprove"/>
+    <bpmn:sequenceFlow id="Flow_Auto_End" sourceRef="Task_AutoCheck" targetRef="End_1"/>
+    <bpmn:sequenceFlow id="Flow_Manual_End" sourceRef="Task_ManualApprove" targetRef="End_1"/>
+  </bpmn:process>
+
+</bpmn:definitions>

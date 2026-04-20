@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ssot-sim"
+version = "0.1.0"
+description = "SSoT BPMN+BPSim to DES simulation prototype (VKR Chapter 2.6)"
+requires-python = ">=3.12"
+dependencies = [
+    "simpy>=4.0",
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "lxml>=4.9",
+    "scipy>=1.10",
+    "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+ssot_sim = "ssot_sim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-p no:dash"

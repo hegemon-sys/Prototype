@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:bpsim="http://www.bpsim.org/schemas/2.0"
+    xmlns:ssot="http://vkr.ssot-sim/schemas/ext/1.0"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    id="Definitions_HRLeave"
+    targetNamespace="http://bpmn.io/schema/bpmn">
+
+  <bpmn:extensionElements>
+    <ssot:ValidationMetadata>
+      <Author>VKR Prototype</Author>
+      <Version>1.0</Version>
+      <ModelType>hr_leave</ModelType>
+    </ssot:ValidationMetadata>
+
+    <bpsim:BPSimData>
+      <bpsim:Scenario id="Scenario_Base" name="Base" base="true">
+        <bpsim:ScenarioParameters>
+          <bpsim:Duration>604800</bpsim:Duration>
+          <bpsim:Seed>7</bpsim:Seed>
+          <bpsim:Replications>5</bpsim:Replications>
+          <bpsim:Warmup>0</bpsim:Warmup>
+        </bpsim:ScenarioParameters>
+
+        <!-- Arrival: one leave request every 4 hours -->
+        <bpsim:ElementParameters elementRef="Start_HR">
+          <bpsim:ControlParameters>
+            <bpsim:InterTriggerTimer>
+              <bpsim:ExponentialDistribution mean="14400"/>
+            </bpsim:InterTriggerTimer>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Task_ReviewApplication: normal(mean=900s, sd=180s) -->
+        <bpsim:ElementParameters elementRef="Task_ReviewApplication">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:NormalDistribution mean="900" standardDeviation="180"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Task_ManagerApproval: triangular(min=1800, mode=3600, max=7200) -->
+        <bpsim:ElementParameters elementRef="Task_ManagerApproval">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:TriangularDistribution min="1800" mode="3600" max="7200"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Task_RegisterLeave: normal(mean=600s, sd=120s) -->
+        <bpsim:ElementParameters elementRef="Task_RegisterLeave">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:NormalDistribution mean="600" standardDeviation="120"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <!-- XOR branch probabilities: 90% approved, 10% rejected -->
+        <bpsim:ElementParameters elementRef="Flow_Approved">
+          <bpsim:ControlParameters>
+            <bpsim:Probability>0.9</bpsim:Probability>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+        <bpsim:ElementParameters elementRef="Flow_Rejected">
+          <bpsim:ControlParameters>
+            <bpsim:Probability>0.1</bpsim:Probability>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Lane resource: 2 HR staff, FIFO -->
+        <bpsim:ElementParameters elementRef="Lane_HR">
+          <bpsim:ResourceParameters>
+            <bpsim:Quantity>2</bpsim:Quantity>
+          </bpsim:ResourceParameters>
+        </bpsim:ElementParameters>
+
+      </bpsim:Scenario>
+    </bpsim:BPSimData>
+
+    <ssot:ResourcePolicy resourceRef="Lane_HR" strategy="FIFO"/>
+  </bpmn:extensionElements>
+
+  <bpmn:process id="Process_HRLeave" isExecutable="false">
+
+    <bpmn:laneSet id="LaneSet_HR">
+      <bpmn:lane id="Lane_HR" name="HR Department">
+        <bpmn:flowNodeRef>Start_HR</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_ReviewApplication</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_ManagerApproval</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GW_ApprovalDecision</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_RegisterLeave</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End_Approved</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End_Rejected</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+
+    <bpmn:startEvent id="Start_HR" name="Leave Request Received"/>
+
+    <bpmn:task id="Task_ReviewApplication" name="Review Application"/>
+
+    <bpmn:task id="Task_ManagerApproval" name="Manager Approval"/>
+
+    <bpmn:exclusiveGateway id="GW_ApprovalDecision" name="Approved?"/>
+
+    <bpmn:task id="Task_RegisterLeave" name="Register Leave"/>
+
+    <bpmn:endEvent id="End_Approved" name="Leave Registered"/>
+
+    <bpmn:endEvent id="End_Rejected" name="Request Rejected"/>
+
+    <bpmn:sequenceFlow id="Flow_Start_Review" sourceRef="Start_HR" targetRef="Task_ReviewApplication"/>
+    <bpmn:sequenceFlow id="Flow_Review_Approval" sourceRef="Task_ReviewApplication" targetRef="Task_ManagerApproval"/>
+    <bpmn:sequenceFlow id="Flow_Approval_GW" sourceRef="Task_ManagerApproval" targetRef="GW_ApprovalDecision"/>
+    <bpmn:sequenceFlow id="Flow_Approved" sourceRef="GW_ApprovalDecision" targetRef="Task_RegisterLeave"/>
+    <bpmn:sequenceFlow id="Flow_Rejected" sourceRef="GW_ApprovalDecision" targetRef="End_Rejected"/>
+    <bpmn:sequenceFlow id="Flow_Register_End" sourceRef="Task_RegisterLeave" targetRef="End_Approved"/>
+
+  </bpmn:process>
+
+</bpmn:definitions>

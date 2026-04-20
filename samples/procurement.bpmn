@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:bpsim="http://www.bpsim.org/schemas/2.0"
+    xmlns:ssot="http://vkr.ssot-sim/schemas/ext/1.0"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    id="Definitions_Procurement"
+    targetNamespace="http://bpmn.io/schema/bpmn">
+
+  <!-- ValidationMetadata (ssot-ext R25) -->
+  <bpmn:extensionElements>
+    <ssot:ValidationMetadata>
+      <Author>VKR Prototype</Author>
+      <Version>1.0</Version>
+      <ModelType>procurement</ModelType>
+    </ssot:ValidationMetadata>
+
+    <!-- BPSim parametric layer -->
+    <bpsim:BPSimData>
+      <bpsim:Scenario id="Scenario_Base" name="Base" base="true">
+        <bpsim:ScenarioParameters>
+          <bpsim:Duration>28800</bpsim:Duration>
+          <bpsim:Seed>42</bpsim:Seed>
+          <bpsim:Replications>10</bpsim:Replications>
+          <bpsim:Warmup>0</bpsim:Warmup>
+        </bpsim:ScenarioParameters>
+
+        <!-- Arrival: exponential inter-arrival, mean=600s -->
+        <bpsim:ElementParameters elementRef="Start_1">
+          <bpsim:ControlParameters>
+            <bpsim:InterTriggerTimer>
+              <bpsim:ExponentialDistribution mean="600"/>
+            </bpsim:InterTriggerTimer>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Task_CreateRequest: normal(mean=300, sd=60) -->
+        <bpsim:ElementParameters elementRef="Task_CreateRequest">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:NormalDistribution mean="300" standardDeviation="60"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Task_Approve: triangular(min=120, mode=300, max=600) -->
+        <bpsim:ElementParameters elementRef="Task_Approve">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:TriangularDistribution min="120" mode="300" max="600"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Task_PlaceOrder: normal(mean=180, sd=30) -->
+        <bpsim:ElementParameters elementRef="Task_PlaceOrder">
+          <bpsim:TimeParameters>
+            <bpsim:ProcessingTime>
+              <bpsim:NormalDistribution mean="180" standardDeviation="30"/>
+            </bpsim:ProcessingTime>
+          </bpsim:TimeParameters>
+        </bpsim:ElementParameters>
+
+        <!-- XOR branch probabilities -->
+        <bpsim:ElementParameters elementRef="Flow_Check_Approve">
+          <bpsim:ControlParameters>
+            <bpsim:Probability>0.8</bpsim:Probability>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <bpsim:ElementParameters elementRef="Flow_Check_Reject">
+          <bpsim:ControlParameters>
+            <bpsim:Probability>0.2</bpsim:Probability>
+          </bpsim:ControlParameters>
+        </bpsim:ElementParameters>
+
+        <!-- Lane resource capacity -->
+        <bpsim:ElementParameters elementRef="Lane_Procurement">
+          <bpsim:ResourceParameters>
+            <bpsim:Quantity>2</bpsim:Quantity>
+          </bpsim:ResourceParameters>
+        </bpsim:ElementParameters>
+
+      </bpsim:Scenario>
+    </bpsim:BPSimData>
+
+    <!-- Resource policy for the lane resource -->
+    <ssot:ResourcePolicy resourceRef="Lane_Procurement" strategy="FIFO"/>
+
+  </bpmn:extensionElements>
+
+  <bpmn:process id="Process_Procurement" isExecutable="false">
+
+    <bpmn:laneSet id="LaneSet_1">
+      <bpmn:lane id="Lane_Procurement" name="Отдел закупок">
+        <bpmn:flowNodeRef>Start_1</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_CreateRequest</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>GW_CheckRequest</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_Approve</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>Task_PlaceOrder</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>End_1</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+
+    <bpmn:startEvent id="Start_1" name="Получена заявка"/>
+
+    <bpmn:task id="Task_CreateRequest" name="Создать заявку"/>
+
+    <bpmn:exclusiveGateway id="GW_CheckRequest" name="Заявка корректна?"/>
+
+    <bpmn:task id="Task_Approve" name="Согласование"/>
+
+    <bpmn:task id="Task_PlaceOrder" name="Размещение заказа"/>
+
+    <bpmn:endEvent id="End_1" name="Заказ размещён"/>
+
+    <!-- Sequence flows -->
+    <bpmn:sequenceFlow id="Flow_Start_Create" sourceRef="Start_1" targetRef="Task_CreateRequest"/>
+    <bpmn:sequenceFlow id="Flow_Create_GW" sourceRef="Task_CreateRequest" targetRef="GW_CheckRequest"/>
+    <bpmn:sequenceFlow id="Flow_Check_Approve" sourceRef="GW_CheckRequest" targetRef="Task_Approve"/>
+    <bpmn:sequenceFlow id="Flow_Check_Reject" sourceRef="GW_CheckRequest" targetRef="Task_CreateRequest"/>
+    <bpmn:sequenceFlow id="Flow_Approve_Place" sourceRef="Task_Approve" targetRef="Task_PlaceOrder"/>
+    <bpmn:sequenceFlow id="Flow_Place_End" sourceRef="Task_PlaceOrder" targetRef="End_1"/>
+
+  </bpmn:process>
+
+</bpmn:definitions>

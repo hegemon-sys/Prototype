@@ -7,8 +7,9 @@ Implemented:
   * WTD   — Waiting Time Distance (normalised Wasserstein-1).
   * Resource utilization Delta — mean absolute deviation across resources.
 
-POSC (partially-ordered stochastic conformance, Leemans et al. 2025) is
-deferred to Phase 3 and intentionally left as a stub that raises.
+`posc` in this module is an approximation metric based on precedence-pair
+distribution overlap. It is intentionally named as a POSC proxy and should
+not be treated as a strict implementation of Leemans et al. (2025).
 
 Event-log columns required: case_id, activity_id, start_time, end_time,
 resource_id. The replication column is optional but used to compute the
@@ -160,7 +161,7 @@ def resource_utilization_delta(sim_log: pd.DataFrame, ref_log: pd.DataFrame) -> 
 
 
 def posc(sim_log: pd.DataFrame, ref_log: pd.DataFrame) -> float:
-    """Partially-ordered stochastic conformance (Phase 3 MVP).
+    """POSC approximation for Phase 3 MVP.
 
     We approximate partially-ordered conformance via precedence-pair
     distribution similarity across traces:
@@ -184,7 +185,7 @@ def evaluate_against_thresholds(
     sim_log: pd.DataFrame,
     ref_log: pd.DataFrame,
 ) -> dict[str, Any]:
-    """Compute all four metrics and check them against the VKR thresholds."""
+    """Compute all metrics and check them against configured thresholds."""
     cfls_v = cfls(sim_log, ref_log)
     ctd_v = ctd(sim_log, ref_log)
     wtd_v = wtd(sim_log, ref_log)

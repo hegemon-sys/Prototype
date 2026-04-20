@@ -69,6 +69,12 @@ class Tables:
     process_id: str | None = None
     # Parser-level warnings (e.g. multi-process collaboration, ignored elements).
     warnings: list[str] = field(default_factory=list)
+    # Collaboration profile for hybrid support/rejection policy.
+    has_collaboration: bool = False
+    process_count: int = 0
+    participants_count: int = 0
+    message_flows_count: int = 0
+    selected_process_id: str | None = None
 
     def summary(self) -> dict[str, int]:
         return {
@@ -80,6 +86,9 @@ class Tables:
             "scenarios": len(self.scenarios),
             "documents": len(self.documents),
             "manual_actions": len(self.manual_actions),
+            "process_count": int(self.process_count),
+            "participants_count": int(self.participants_count),
+            "message_flows_count": int(self.message_flows_count),
         }
 
 

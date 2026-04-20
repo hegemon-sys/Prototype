@@ -132,14 +132,20 @@ Exit code: 0 on success, 1 on blocking validation failure, 2 on parse error.
 
 ## Validator coverage
 
-Blocking: R1, R2, R3, R4, R11, R12, R13, R14, R15, R16, R17, R21, R22, R23.
+Blocking: R1, R2, R3, R4, R8, R11, R12, R13, R14, R15, R16, R17, R19, R20, R21, R22, R23, R24.
 
-Warning-only: R5, R6, R7, R9, R10, R18, R25, R26.
+Warning-only: R5, R7, R9, R10, R18, R25.
+
+Expert-review: R6.
+
+External integration status: R26.
 
 Notes:
 - `R6` uses expert sign-off metadata (`ValidationMetadata.AtomicityReview`).
 - `R26` expects external verification metadata (`FormalVerificationStatus`,
   optional `FormalVerificationTool`).
+- `R24` enforces collaboration policy: supported subset is limited, unsupported
+  multi-process/message-flow models are blocked.
 
 See `src/ssot_sim/validator.py` for exact rule semantics.
 
@@ -158,15 +164,33 @@ Key tests:
 - `tests/test_documents_manual.py` — documents/manual actions extraction.
 - `tests/test_heatmap.py` — bottleneck summary + Excel heatmap sheets.
 - `tests/test_phase3_runtime.py` — OR-join/boundary/MI/loop runtime checks.
-- `tests/test_validator.py` — Phase 3 validator rule checks (R11–R14).
-- `tests/test_metrics.py` — includes POSC and threshold evaluation.
+- `tests/test_validator.py` — validator checks including R8/R19/R20.
+- `tests/test_collaboration_policy.py` — collaboration profile + R24 behavior.
+- `tests/test_condition_eval.py` — safe condition-expression evaluator.
+- `tests/test_runtime_conditions.py` — runtime condition routing behavior.
+- `tests/test_runtime_hardening.py` — loop guard, MI, FIFO/LIFO/priority checks.
+- `tests/test_metrics.py` — includes POSC approximation and threshold evaluation.
 
 ## Current limitations
 
-- `conditionExpression` support in routing is limited to literal
-  true/false expressions.
+- `conditionExpression` supports a safe subset only:
+  boolean literals, comparisons, and context lookups (`case.*`, `scenario.*`,
+  `context.*`). Unsupported expressions are rejected.
+- Collaboration subset is intentionally limited. Supported: single executable
+  process semantics (with optional lightweight collaboration wrapper and no
+  executable message-flow coupling). Unsupported collaboration structures are
+  blocked by validator rule `R24`.
+- OR-join is supported only for constrained `ORJoinActivation` forms (`any(...)`,
+  `all(...)`, `|`, `,` lists matching gateway predecessors).
+- Parallel MI combined with interrupting boundary events is outside supported
+  runtime subset and is blocked by validator.
 - `ncases`/`throughput_until_n` treat document/manual semantics as
   analytical outputs, not as full executable document lifecycle logic.
+
+## Metrics note
+
+`POSC` in CLI/metrics output is a **POSC approximation** based on precedence-pair
+distribution overlap, not a strict implementation of Leemans et al. (2025).
 
 ## Phase 3 sample
 

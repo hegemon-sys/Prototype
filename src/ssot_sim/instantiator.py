@@ -13,6 +13,7 @@ from typing import Any, Literal
 import numpy as np
 import simpy
 
+from .condition_eval import evaluate_condition_expression
 from .model.abstract import (
     AbstractActivity,
     AbstractModel,
@@ -59,6 +60,7 @@ class CaseState:
     completed: bool = False
     token_seq: int = 0
     split_seq: int = 0
+    step_count: int = 0
     join_waiting: dict[tuple[str, str], set[str]] = field(default_factory=dict)
 
 
@@ -79,6 +81,7 @@ class SimulationContext:
     lifo_counters: dict[str, int] = field(default_factory=dict)
     boundary_events_by_activity: dict[str, list[Any]] = field(default_factory=dict)
     cases: dict[str, CaseState] = field(default_factory=dict)
+    max_case_steps: int = 50000
 
 
 def _make_resource(env: simpy.Environment, r: AbstractResource) -> simpy.Resource:
@@ -179,7 +182,8 @@ def _case_runner(ctx: SimulationContext, case_id: str, entry_node: str):
         replication=ctx.replication,
     ))
 
-    first_hops = _pick_successors(ctx, state, entry_node, "root", entry_node)
+    root_token = Token(node_id=entry_node, group_id="root", token_id=f"{case_id}/root", via_node=None)
+    first_hops = _pick_successors(ctx, state, root_token, entry_node, "root", entry_node)
     if not first_hops:
         state.done_event.succeed(env.now)
     for node_id, group_id in first_hops:
@@ -223,6 +227,12 @@ def _token_process(ctx: SimulationContext, state: CaseState, token: Token):
     via = token.via_node
 
     while current is not None:
+        state.step_count += 1
+        if state.step_count > ctx.max_case_steps:
+            raise RuntimeError(
+                f"Case '{state.case_id}' exceeded max steps ({ctx.max_case_steps}). "
+                "Likely unbounded loop/cycle in process model."
+            )
         if current in model.end_nodes:
             state.reached_end = True
             ctx.trace.append(TraceRecord(
@@ -252,7 +262,7 @@ def _token_process(ctx: SimulationContext, state: CaseState, token: Token):
             sig = model.signal_events[current]
             if sig.duration is not None:
                 yield env.timeout(max(sig.duration.sample(ctx.rng), 0.0))
-            next_hops = _pick_successors(ctx, state, current, token.group_id, current)
+            next_hops = _pick_successors(ctx, state, token, current, token.group_id, current)
         else:
             break
 
@@ -292,6 +302,15 @@ def _run_activity(
     docs_serialized = ",".join(doc_ids) if doc_ids else None
     loops = max(1, int(act.loop_max))
     mi_count = max(1, int(act.mi_cardinality if act.multi_instance else 1))
+    if (
+        act.multi_instance
+        and not act.mi_sequential
+        and any(sig.interrupting for sig in ctx.boundary_events_by_activity.get(act.id, []))
+    ):
+        raise RuntimeError(
+            f"Activity '{act.id}' uses parallel MI with interrupting boundary event; "
+            "this combination is outside supported runtime subset."
+        )
 
     for loop_idx in range(1, loops + 1):
         if act.multi_instance and not act.mi_sequential and mi_count > 1:
@@ -313,7 +332,7 @@ def _run_activity(
                 if interrupted:
                     return boundary_hops
 
-    return _pick_successors(ctx, state, act.id, token.group_id, act.id)
+    return _pick_successors(ctx, state, token, act.id, token.group_id, act.id)
 
 
 def _run_single_instance(
@@ -344,7 +363,7 @@ def _run_single_instance(
                 is_manual, docs_serialized, loop_idx, mi_idx
             )
             _record_boundary_trace(ctx, state.case_id, token.token_id, int_sig.id, int_sig.name)
-            return True, _pick_successors(ctx, state, int_sig.id, token.group_id, int_sig.id)
+            return True, _pick_successors(ctx, state, token, int_sig.id, token.group_id, int_sig.id)
         yield env.timeout(duration)
         end = env.now
         _record_activity_trace(
@@ -373,7 +392,7 @@ def _run_single_instance(
                 getattr(resource, "capacity", None), is_manual, docs_serialized, loop_idx, mi_idx
             )
             _record_boundary_trace(ctx, state.case_id, token.token_id, int_sig.id, int_sig.name)
-            return True, _pick_successors(ctx, state, int_sig.id, token.group_id, int_sig.id)
+            return True, _pick_successors(ctx, state, token, int_sig.id, token.group_id, int_sig.id)
         yield env.timeout(duration)
         end = env.now
     finally:
@@ -393,7 +412,8 @@ def _route_gateway(
     via_node: str | None,
 ) -> list[tuple[str, str]]:
     gw = ctx.model.routing_points[gateway_id]
-    succ = _filter_by_conditions(ctx.model.successors(gateway_id))
+    condition_context = _condition_context(ctx, state, token, gateway_id)
+    succ = _filter_by_conditions(ctx.model.successors(gateway_id), condition_context)
     if gw.direction == "split":
         if not succ:
             return []
@@ -417,13 +437,14 @@ def _route_gateway(
     mode, required = _parse_join_activation(gw, predecessors)
     if _join_ready(mode, required, incoming):
         state.join_waiting.pop((gateway_id, token.group_id), None)
-        return _pick_successors(ctx, state, gateway_id, token.group_id, gateway_id)
+        return _pick_successors(ctx, state, token, gateway_id, token.group_id, gateway_id)
     return []
 
 
 def _pick_successors(
     ctx: SimulationContext,
     state: CaseState,
+    token: Token,
     node_id: str,
     group_id: str,
     _via_node: str,
@@ -431,7 +452,8 @@ def _pick_successors(
     succ = ctx.model.successors(node_id)
     if not succ:
         return []
-    succ = _filter_by_conditions(succ)
+    condition_context = _condition_context(ctx, state, token, node_id)
+    succ = _filter_by_conditions(succ, condition_context)
     if not succ:
         return []
     if len(succ) == 1:
@@ -507,23 +529,30 @@ def _choose_inclusive_branches(
 
 
 def _evaluate_condition(cond: str | None) -> bool | None:
-    if cond is None:
-        return None
-    text = cond.strip().lower()
-    if text in {"true", "1", "yes"}:
-        return True
-    if text in {"false", "0", "no"}:
-        return False
-    return None
+    return _evaluate_condition_with_context(cond, {"case": {}, "scenario": {}, "context": {}})
+
+
+def _evaluate_condition_with_context(
+    cond: str | None,
+    condition_context: dict[str, dict[str, Any]],
+) -> bool | None:
+    result = evaluate_condition_expression(cond, condition_context)
+    if not result.supported:
+        raise RuntimeError(
+            f"Unsupported conditionExpression '{cond}': {result.reason}. "
+            "Use supported safe subset only."
+        )
+    return result.value
 
 
 def _filter_by_conditions(
     succ: list[tuple[str, float | None, str | None, bool]],
+    condition_context: dict[str, dict[str, Any]],
 ) -> list[tuple[str, float | None, str | None, bool]]:
     evaluated = []
     undecidable = []
     for edge in succ:
-        verdict = _evaluate_condition(edge[2])
+        verdict = _evaluate_condition_with_context(edge[2], condition_context)
         if verdict is True:
             evaluated.append(edge)
         elif verdict is None:
@@ -554,20 +583,50 @@ def _parse_join_activation(
     if normalized.startswith("any(") and normalized.endswith(")"):
         inside = spec[4:-1]
         refs = {x.strip() for x in inside.replace("|", ",").split(",") if x.strip()}
-        return "any", refs & all_predecessors or all_predecessors
+        if not refs:
+            raise RuntimeError(f"Invalid ORJoinActivation on '{gateway.id}': any() requires refs")
+        subset = refs & all_predecessors
+        if not subset:
+            raise RuntimeError(
+                f"Invalid ORJoinActivation on '{gateway.id}': refs {sorted(refs)} "
+                "do not match gateway predecessors"
+            )
+        return "any", subset
     if normalized.startswith("all(") and normalized.endswith(")"):
         inside = spec[4:-1]
         refs = {x.strip() for x in inside.replace("|", ",").split(",") if x.strip()}
-        return "all", refs & all_predecessors or all_predecessors
+        if not refs:
+            raise RuntimeError(f"Invalid ORJoinActivation on '{gateway.id}': all() requires refs")
+        subset = refs & all_predecessors
+        if not subset:
+            raise RuntimeError(
+                f"Invalid ORJoinActivation on '{gateway.id}': refs {sorted(refs)} "
+                "do not match gateway predecessors"
+            )
+        return "all", subset
     if "|" in spec:
         refs = {x.strip() for x in spec.split("|") if x.strip()}
-        return "any", refs & all_predecessors or all_predecessors
+        subset = refs & all_predecessors
+        if not subset:
+            raise RuntimeError(
+                f"Invalid ORJoinActivation on '{gateway.id}': refs {sorted(refs)} "
+                "do not match gateway predecessors"
+            )
+        return "any", subset
     if "," in spec:
         refs = {x.strip() for x in spec.split(",") if x.strip()}
-        return "all", refs & all_predecessors or all_predecessors
+        subset = refs & all_predecessors
+        if not subset:
+            raise RuntimeError(
+                f"Invalid ORJoinActivation on '{gateway.id}': refs {sorted(refs)} "
+                "do not match gateway predecessors"
+            )
+        return "all", subset
     if spec in all_predecessors:
         return "any", {spec}
-    return "all", all_predecessors
+    raise RuntimeError(
+        f"Invalid ORJoinActivation on '{gateway.id}': unsupported format '{spec}'"
+    )
 
 
 def _join_ready(mode: Literal["all", "any"], required: set[str], arrived: set[str]) -> bool:
@@ -612,7 +671,7 @@ def _fire_non_interrupting_boundary(
     if state.completed:
         return
     _record_boundary_trace(ctx, state.case_id, token.token_id, sig.id, sig.name)
-    for next_node, next_group in _pick_successors(ctx, state, sig.id, token.group_id, sig.id):
+    for next_node, next_group in _pick_successors(ctx, state, token, sig.id, token.group_id, sig.id):
         _spawn_token(ctx, state, next_node, next_group, sig.id)
 
 
@@ -694,3 +753,31 @@ def _documents_for_activity(ctx: SimulationContext, activity_id: str) -> list[st
             docs.append(d.object_ref or d.id)
     docs.sort()
     return docs
+
+
+def _condition_context(
+    ctx: SimulationContext,
+    state: CaseState,
+    token: Token,
+    current_node: str,
+) -> dict[str, dict[str, Any]]:
+    scenario = ctx.model.scenario
+    return {
+        "case": {
+            "id": state.case_id,
+            "token_id": token.token_id,
+            "group_id": token.group_id,
+            "current_node": current_node,
+            "completed_cases": ctx.completed_cases,
+        },
+        "scenario": {
+            "id": scenario.id if scenario else "default",
+            "run_mode": scenario.run_mode if scenario else "horizon",
+            "target_cases": scenario.target_cases if scenario else None,
+            "replication": ctx.replication,
+        },
+        "context": {
+            "time": float(ctx.env.now),
+            "case_counter": ctx.case_counter,
+        },
+    }

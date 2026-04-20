@@ -335,7 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Output path for the parameterised BPMN")
     pap.set_defaults(func=_cmd_apply_params)
 
-    pm = sub.add_parser("metrics", help="Compare a simulated event log against a reference (CFLS/CTD/WTD/ΔUtil)")
+    pm = sub.add_parser("metrics", help="Compare a simulated event log against a reference (CFLS/CTD/WTD/ΔUtil/POSC-approx)")
     pm.add_argument("event_log", type=str, help="Path to the simulated event_log.csv")
     pm.add_argument("--reference", type=str, required=True,
                     help="Path to the reference event log CSV")

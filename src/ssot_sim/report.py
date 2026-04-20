@@ -1,10 +1,12 @@
 """Generate an Excel results report from a simulated event log (VKR 2.6).
 
-Four sheets (Russian headers):
+Workbook sheets (Russian headers):
   Сводка          — key-value summary statistics
   Журнал событий  — full event log with translated column names
   Активности      — per-activity aggregates
   Ресурсы         — resource utilisation table
+  Узкие места     — bottleneck ranking + heat colors
+  Артефакты       — manual actions and document ids
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ def write_report(
     summary: dict[str, Any] | None,
     out_path: Path | str,
 ) -> Path:
-    """Write a 4-sheet Excel report.
+    """Write an Excel report with summary, log and analytics sheets.
 
     If *summary* is None it is recalculated from *event_log* so the command
     can be driven by event_log.csv alone.

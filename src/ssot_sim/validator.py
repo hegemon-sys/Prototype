@@ -7,12 +7,16 @@ Phase 1 coverage (per the approved plan):
     R2  every element reachable from start
     R3  every element reaches an end; no dangling sequence flows
     R4  unique ids across activities, gateways, events, flows
+    R8  branching is explicit via gateways + conditionExpression subset is safe
+    R19 timer-based waits are explicitly parameterised
+    R20 start triggers provide arrival distributions
     R15 each activity has TimeParameters (processing time distribution)
     R16 XOR split: outgoing probabilities sum to 1.0 (tolerance 1e-3)
     R17 each activity either has explicit resource or inherits one via lane
     R21 ScenarioParameters present (duration, seed, replications)
     R22 XML parses (checked by the parser; here just a marker)
     R23 referential integrity: every id reference targets an existing element
+    R24 collaboration/message flow policy is supported by runtime subset
 
   WARNING_ONLY:
     R5  task has a non-empty name
@@ -22,13 +26,13 @@ Phase 1 coverage (per the approved plan):
     R18 resource capacity is a positive integer
     R25 ValidationMetadata block is present
 
-  PHASE 3:
-    R6  activity atomicity (review-oriented warning)
+  PHASE 3 / CLASSIFIED:
+    R6  activity atomicity (expert-review severity)
     R11 OR-Join activation specification for inclusive joins
     R12 multi-instance activities are explicitly parameterised
     R13 boundary events are structurally valid
     R14 explicit loop bounds are valid where declared
-    R26 external formal verification status is recorded
+    R26 external formal verification status is recorded (external severity)
 """
 
 from __future__ import annotations
@@ -38,11 +42,12 @@ from typing import Callable, Literal
 
 import pandas as pd
 
+from .condition_eval import validate_condition_expression
 from .model.tables import Tables
 
 
 Status = Literal["PASS", "FAIL", "WARN", "SKIPPED"]
-Severity = Literal["blocking", "warning", "info"]
+Severity = Literal["blocking", "warning", "info", "expert-review", "external"]
 
 
 @dataclass
@@ -211,6 +216,58 @@ def _r15_time_parameters(t: Tables) -> RuleResult:
                       f"All {len(t.activities)} activities have TimeParameters")
 
 
+def _r8_explicit_routing_and_conditions(t: Tables) -> RuleResult:
+    gateway_ids = set(t.gateways["id"].dropna().tolist())
+    split_counts = t.flows.groupby("source_id").size().to_dict()
+    bad_splits: list[str] = []
+    for src, count in split_counts.items():
+        if int(count) > 1 and src not in gateway_ids:
+            bad_splits.append(str(src))
+    unsupported_conditions: list[str] = []
+    for _, flow in t.flows.iterrows():
+        cond = flow.get("condition")
+        if isinstance(cond, str) and cond.strip():
+            check = validate_condition_expression(cond)
+            if not check.supported:
+                unsupported_conditions.append(f"{flow['id']}: {check.reason}")
+    if bad_splits or unsupported_conditions:
+        parts: list[str] = []
+        if bad_splits:
+            parts.append(f"Non-gateway branching nodes: {sorted(set(bad_splits))}")
+        if unsupported_conditions:
+            parts.append(f"Unsupported conditionExpression: {unsupported_conditions[:3]}")
+        return RuleResult("R8", "FAIL", "blocking", "; ".join(parts))
+    return RuleResult("R8", "PASS", "blocking", "Branching is gateway-explicit and conditions use safe subset")
+
+
+def _r19_timer_waits_are_parameterised(t: Tables) -> RuleResult:
+    waits = t.events[
+        (t.events["kind"].isin(["boundary", "intermediate_catch"]))
+        & (t.events["trigger"].fillna("").astype(str) == "timer")
+    ]
+    if waits.empty:
+        return RuleResult("R19", "PASS", "blocking", "No timer-based waiting events detected")
+    missing = waits[waits["arrival_distribution"].fillna("").astype(str).str.strip() == ""]["id"].tolist()
+    if missing:
+        return RuleResult(
+            "R19",
+            "FAIL",
+            "blocking",
+            f"Timer events without InterTriggerTimer distribution: {missing}",
+        )
+    return RuleResult("R19", "PASS", "blocking", f"Timer waiting events parameterised: {len(waits)}")
+
+
+def _r20_start_arrivals(t: Tables) -> RuleResult:
+    starts = t.events[t.events["kind"] == "start"]
+    if starts.empty:
+        return RuleResult("R20", "SKIPPED", "blocking", "No start events (see R1)")
+    missing = starts[starts["arrival_distribution"].fillna("").astype(str).str.strip() == ""]["id"].tolist()
+    if missing:
+        return RuleResult("R20", "FAIL", "blocking", f"Start events without arrival distribution: {missing}")
+    return RuleResult("R20", "PASS", "blocking", f"All {len(starts)} start events have arrival distribution")
+
+
 def _r16_xor_probabilities(t: Tables) -> RuleResult:
     tol = 1e-3
     problems: list[str] = []
@@ -334,6 +391,30 @@ def _r23_referential_integrity(t: Tables) -> RuleResult:
     return RuleResult("R23", "PASS", "blocking", "All id references resolve")
 
 
+def _r24_collaboration_policy(t: Tables) -> RuleResult:
+    proc_count = int(getattr(t, "process_count", 0) or 0)
+    participants = int(getattr(t, "participants_count", 0) or 0)
+    msg_flows = int(getattr(t, "message_flows_count", 0) or 0)
+    has_collab = bool(getattr(t, "has_collaboration", False))
+    selected = getattr(t, "selected_process_id", None)
+    if not has_collab and proc_count <= 1:
+        return RuleResult("R24", "PASS", "blocking", "Single-process model (no collaboration)")
+    if has_collab and proc_count <= 1 and msg_flows == 0:
+        return RuleResult(
+            "R24",
+            "PASS",
+            "blocking",
+            f"Supported collaboration subset: participants={participants}, process={selected or '?'}",
+        )
+    return RuleResult(
+        "R24",
+        "FAIL",
+        "blocking",
+        "Unsupported collaboration/multi-process configuration for current runtime "
+        f"(process_count={proc_count}, participants={participants}, message_flows={msg_flows})",
+    )
+
+
 def _r11_or_join_activation(t: Tables) -> RuleResult:
     joins = t.gateways[
         (t.gateways["kind"] == "inclusive") & (t.gateways["direction"] == "join")
@@ -346,6 +427,23 @@ def _r11_or_join_activation(t: Tables) -> RuleResult:
     if missing:
         return RuleResult("R11", "FAIL", "blocking",
                           f"Inclusive join(s) without ORJoinActivation: {missing}")
+    flow_pred = t.flows.groupby("target_id")["source_id"].apply(list).to_dict()
+    malformed: list[str] = []
+    for _, row in joins.iterrows():
+        gid = row["id"]
+        spec = str(row.get("or_join_activation") or "").strip()
+        preds = set(flow_pred.get(gid, []))
+        parsed = _parse_or_join_spec(spec)
+        if parsed is None:
+            malformed.append(f"{gid}: malformed activation '{spec}'")
+            continue
+        mode, refs = parsed
+        if refs and not (refs & preds):
+            malformed.append(f"{gid}: activation refs do not match predecessors")
+        if mode == "any" and not refs:
+            malformed.append(f"{gid}: any() must list at least one predecessor")
+    if malformed:
+        return RuleResult("R11", "FAIL", "blocking", "; ".join(malformed[:5]))
     return RuleResult("R11", "PASS", "blocking",
                       f"ORJoinActivation defined for {len(joins)} inclusive join(s)")
 
@@ -357,9 +455,27 @@ def _r12_multi_instance_parameters(t: Tables) -> RuleResult:
     if mi.empty:
         return RuleResult("R12", "PASS", "blocking", "No multi-instance activities declared")
     bad = mi[mi["mi_cardinality"].fillna(0).astype(int) < 1]["id"].tolist()
+    attached_interrupting = set(
+        t.events[
+            (t.events["kind"] == "boundary")
+            & t.events["interrupting"].fillna(True).astype(bool)
+        ]["attached_to"].dropna().astype(str).tolist()
+    )
+    parallel_unsafe = mi[
+        (~mi["mi_sequential"].fillna(True).astype(bool))
+        & (mi["id"].astype(str).isin(attached_interrupting))
+    ]["id"].tolist()
     if bad:
         return RuleResult("R12", "FAIL", "blocking",
                           f"Multi-instance activities require mi_cardinality >= 1: {bad}")
+    if parallel_unsafe:
+        return RuleResult(
+            "R12",
+            "FAIL",
+            "blocking",
+            "Parallel MI with interrupting boundary events is outside supported subset: "
+            f"{parallel_unsafe}",
+        )
     return RuleResult("R12", "PASS", "blocking",
                       f"Multi-instance activities validated: {len(mi)}")
 
@@ -392,8 +508,11 @@ def _r14_bounded_loops(t: Tables) -> RuleResult:
     if explicit.empty:
         return RuleResult("R14", "PASS", "blocking", "No explicit loop bounds declared")
     bad = explicit[explicit["loop_max"].fillna(0).astype(int) < 1]["id"].tolist()
+    too_large = explicit[explicit["loop_max"].fillna(1).astype(int) > 1000]["id"].tolist()
     if bad:
         return RuleResult("R14", "FAIL", "blocking", f"Invalid loop_max values: {bad}")
+    if too_large:
+        return RuleResult("R14", "FAIL", "blocking", f"loop_max too large for supported subset: {too_large}")
     return RuleResult("R14", "PASS", "blocking",
                       f"Explicit loop bounds validated: {len(explicit)}")
 
@@ -457,11 +576,11 @@ def _r6_activity_atomicity(t: Tables) -> RuleResult:
     # metadata when teams decide to enforce it.
     status = str(t.validation_metadata.get("AtomicityReview", "")).strip().lower()
     if status in {"ok", "approved", "pass"}:
-        return RuleResult("R6", "PASS", "warning", "AtomicityReview sign-off is present")
+        return RuleResult("R6", "PASS", "expert-review", "AtomicityReview sign-off is present")
     return RuleResult(
         "R6",
         "WARN",
-        "warning",
+        "expert-review",
         "Atomicity requires expert review; add ValidationMetadata.AtomicityReview=approved to sign off",
     )
 
@@ -473,13 +592,37 @@ def _r26_external_verification(t: Tables) -> RuleResult:
         msg = "External verification status is recorded as PASS"
         if tool:
             msg += f" ({tool})"
-        return RuleResult("R26", "PASS", "warning", msg)
+        return RuleResult("R26", "PASS", "external", msg)
     return RuleResult(
         "R26",
         "WARN",
-        "warning",
+        "external",
         "External formal verification result is not recorded (add FormalVerificationStatus/Tool metadata)",
     )
+
+
+def _parse_or_join_spec(spec: str) -> tuple[str, set[str]] | None:
+    text = spec.strip()
+    if not text:
+        return None
+    low = text.lower()
+    if low.startswith("any(") and text.endswith(")"):
+        body = text[text.find("(") + 1:-1].strip()
+        refs = {x.strip() for x in body.replace("|", ",").split(",") if x.strip()}
+        return "any", refs
+    if low.startswith("all(") and text.endswith(")"):
+        body = text[text.find("(") + 1:-1].strip()
+        refs = {x.strip() for x in body.replace("|", ",").split(",") if x.strip()}
+        return "all", refs
+    if "|" in text:
+        refs = {x.strip() for x in text.split("|") if x.strip()}
+        return ("any", refs) if refs else None
+    if "," in text:
+        refs = {x.strip() for x in text.split(",") if x.strip()}
+        return ("all", refs) if refs else None
+    if text:
+        return "any", {text}
+    return None
 
 
 BLOCKING_RULES: list[Callable[[Tables], RuleResult]] = [
@@ -487,12 +630,16 @@ BLOCKING_RULES: list[Callable[[Tables], RuleResult]] = [
     _r2_reachable_from_start,
     _r3_reaches_end,
     _r4_unique_ids,
+    _r8_explicit_routing_and_conditions,
+    _r19_timer_waits_are_parameterised,
+    _r20_start_arrivals,
     _r15_time_parameters,
     _r16_xor_probabilities,
     _r17_resource_binding,
     _r21_scenario_parameters,
     _r22_xml_valid,
     _r23_referential_integrity,
+    _r24_collaboration_policy,
     _r11_or_join_activation,
     _r12_multi_instance_parameters,
     _r13_boundary_events,

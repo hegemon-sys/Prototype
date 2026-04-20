@@ -71,12 +71,23 @@ def parse_bpmn(path: str | Path) -> Tables:
     root = tree.getroot()
 
     tables = create_empty_tables()
+    collab_profile = _extract_collaboration_profile(root)
+    tables.has_collaboration = collab_profile["has_collaboration"]
+    tables.process_count = collab_profile["process_count"]
+    tables.participants_count = collab_profile["participants_count"]
+    tables.message_flows_count = collab_profile["message_flows_count"]
+    if collab_profile["has_collaboration"] and collab_profile["message_flows_count"] > 0:
+        tables.warnings.append(
+            f"Collaboration contains {collab_profile['message_flows_count']} messageFlow(s); "
+            "only sequenceFlow semantics are executable in this runtime."
+        )
 
     # --- Pass 1: structural layer ------------------------------------------
-    process = _find_main_process(root, tables.warnings)
+    process = _find_main_process(root, tables.warnings, collab_profile)
     if process is None:
         raise ParseError("No <bpmn:process> found")
     tables.process_id = process.get("id")
+    tables.selected_process_id = tables.process_id
 
     activities: list[dict[str, Any]] = []
     gateways: list[dict[str, Any]] = []
@@ -282,7 +293,24 @@ def _sync_manual_actions_resource_refs(tables: Tables) -> None:
 
 # --- helpers ---------------------------------------------------------------
 
-def _find_main_process(root, _warnings: list[str] | None = None) -> Any | None:
+def _extract_collaboration_profile(root) -> dict[str, int | bool]:
+    collaborations = list(root.iter(bpmn("collaboration")))
+    participants = [p for c in collaborations for p in c.iter(bpmn("participant"))]
+    message_flows = [m for c in collaborations for m in c.iter(bpmn("messageFlow"))]
+    process_count = sum(1 for _ in root.iter(bpmn("process")))
+    return {
+        "has_collaboration": bool(collaborations),
+        "participants_count": len(participants),
+        "message_flows_count": len(message_flows),
+        "process_count": process_count,
+    }
+
+
+def _find_main_process(
+    root,
+    _warnings: list[str] | None = None,
+    collab_profile: dict[str, int | bool] | None = None,
+) -> Any | None:
     all_procs = list(root.iter(bpmn("process")))
     if not all_procs:
         return None
@@ -293,12 +321,19 @@ def _find_main_process(root, _warnings: list[str] | None = None) -> Any | None:
     chosen = max(candidates, key=lambda p: sum(1 for _ in p))
     if len(all_procs) > 1 and _warnings is not None:
         pid = chosen.get("id", "?")
+        part_cnt = int((collab_profile or {}).get("participants_count", 0))
+        msg_cnt = int((collab_profile or {}).get("message_flows_count", 0))
         _warnings.append(
             f"Collaboration contains {len(all_procs)} process(es); "
             f"simulating only '{pid}' (largest with startEvent). "
             f"{len(all_procs) - 1} process(es) ignored — "
             "multi-process collaboration is not supported in this MVP."
         )
+        if part_cnt or msg_cnt:
+            _warnings.append(
+                f"Collaboration profile: participants={part_cnt}, message_flows={msg_cnt}. "
+                "Validator enforces supported subset and can block unsupported models."
+            )
     return chosen
 
 

@@ -75,3 +75,35 @@ def test_r11_fails_without_or_join_activation():
     report = validate(tables)
     by_id = {r.rule_id: r for r in report.results}
     assert by_id["R11"].status == "FAIL"
+
+
+def test_r8_fails_on_non_gateway_branching():
+    tables = parse_bpmn(SAMPLE)
+    extra = tables.flows.iloc[0].copy()
+    extra["id"] = "Flow_Extra_Branch"
+    extra["source_id"] = "Task_CreateRequest"
+    extra["target_id"] = "Task_PlaceOrder"
+    tables.flows = pd.concat([tables.flows, extra.to_frame().T], ignore_index=True)
+    report = validate(tables)
+    by_id = {r.rule_id: r for r in report.results}
+    assert by_id["R8"].status == "FAIL"
+
+
+def test_r19_fails_on_timer_without_distribution():
+    tables = parse_bpmn(PHASE3_SAMPLE)
+    mask = tables.events["id"] == "Boundary_Timer_Main"
+    tables.events.loc[mask, "arrival_distribution"] = None
+    tables.events.loc[mask, "arrival_params"] = None
+    report = validate(tables)
+    by_id = {r.rule_id: r for r in report.results}
+    assert by_id["R19"].status == "FAIL"
+
+
+def test_r20_fails_when_start_has_no_arrival_distribution():
+    tables = parse_bpmn(SAMPLE)
+    start_mask = tables.events["kind"] == "start"
+    tables.events.loc[start_mask, "arrival_distribution"] = None
+    tables.events.loc[start_mask, "arrival_params"] = None
+    report = validate(tables)
+    by_id = {r.rule_id: r for r in report.results}
+    assert by_id["R20"].status == "FAIL"
